@@ -27,7 +27,7 @@ A question sees up to five of the last answered side questions about the same co
 ## What the answering model sees
 
 - **Claude, asked about a Claude session:** everything the session itself sees now, plus its first prompt if it has been compacted. It resumes a throwaway copy, so a long session costs that much input each time.
-- **Anyone else:** the whole transcript, including the turn in progress. If that is over the size limit (100,000 characters by default, roughly 25,000 to 33,000 tokens), long tool output is shortened first. If it is still over, it gets everything you and the agent said, the latest compaction summary, and as many of the newest tool calls as fit. If the conversation alone is over the limit, long messages are shortened, and then the oldest are dropped, except the first prompt. Attachments are named, not sent.
+- **Anyone else:** the whole transcript, including the turn in progress. If that is over the size limit (100,000 characters by default, roughly 25,000 to 33,000 tokens), long tool output is shortened first. If it is still over, it gets everything you and the agent said, then the latest compaction summary and as many of the newest tool calls as fit. If the conversation alone is over the limit, long messages are shortened, and then the oldest are dropped, except the first prompt, and the compaction summary is kept to cover them. Attachments are named, not sent.
 - **Gemini** gets at most 188,000 bytes, because `agy` silently drops the end of a longer message.
 
 Claude also gets the transcript when the session was switched from another agent, or when Claude's own copy of the conversation is missing, incomplete or won't open.

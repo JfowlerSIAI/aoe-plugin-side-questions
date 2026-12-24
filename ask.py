@@ -21,6 +21,7 @@ GEMINI_RULES = {"permissions": {"allow": [], "deny": ["command(*)", "write_file(
 GEMINI_NOTE = " You can't run commands or use the web here. Read files with your file tools."
 # agy 1.6.4 drops everything past 192,000 characters of a message, without saying so.
 GEMINI_PROMPT_BYTES = 188_000
+CANT_RESUME = re.compile(r"no conversation found|prompt is too long|context (window|limit|length)", re.IGNORECASE)  # what Claude Code says
 RESULTS = ("content", "output", "new_text", "old_text", "result", "last_text", "text")  # what a tool returned, not what it was asked
 NAME = r"[\w.\-:]{0,60}\w"
 
@@ -181,7 +182,7 @@ def touched(session, cwd, private):
     split = re.compile(r"[^\s\"'`=:;,|&<>(){}\[\]\\]+")
     for record in session.work:
         texts = list(strings(record))
-        if not any(name in text for _, text in texts for name in names):
+        if not any(name in text.replace("\\", "") for _, text in texts for name in names):
             continue
         asked = [text for key, text in texts if key not in (*RESULTS, "description")]
         words = [word for text in asked for word in split.findall(text)]
@@ -195,8 +196,16 @@ def touched(session, cwd, private):
                 for folder in private:
                     if path.is_relative_to(folder):
                         return folder
-        for folder in private:  # a name that the split above takes apart
-            if split.fullmatch(str(folder)) is None and any(str(folder) in text.replace("\\", "") for _, text in texts):
+        for folder in private:
+            if split.fullmatch(str(folder)):
+                continue
+            # A space or the like in its path, which the split above takes apart. Its name anywhere in what was asked is enough.
+            near = os.path.relpath(folder, bases[0])
+            ways = [str(folder), str(folder).replace(str(Path.home()), "~", 1), f"{near}/", f"{folder.name}/"]
+            if split.fullmatch(folder.name):
+                ways.pop()
+            if any(way in text.replace("\\", "") for _, text in texts for way in ways) or (
+                    not split.fullmatch(folder.name) and any(folder.name in text.replace("\\", "") for text in asked)):
                 return folder
     return None
 
@@ -357,7 +366,7 @@ def claude_answer(stdout, answerer):
         elif event.get("type") == "result":
             text = event.get("result") or ""
             if event.get("is_error"):
-                raise AskError(f"Claude didn't answer: {text or event.get('subtype')}")
+                raise AskError(f"Claude didn't answer: {text or '; '.join(event.get('errors') or []) or event.get('subtype')}")
             answerer.label = model or answerer.label  # Claude Code can fall back to another model, so name the one that answered
             return text
     return ""

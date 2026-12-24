@@ -182,12 +182,26 @@ class Transcript(unittest.TestCase):
             self.assertIn(want, text)
             self.assertNotIn(gone, text)
             self.assertIn("the compaction summary", saw)
+        long = [line for i in range(20) for line in (prompt(f"q{i}" + "x" * 2_500), frame("AgentMessageChunk", text="y" * 2_500, message_id=str(i)))]
+        for size, says in ((10_000, "the compaction summary"), (90_000, "a shortened compaction summary")):
+            text, saw = transcript.handoff(transcript.fold([*long, summary("1", "START" + "s" * size)]), 100_000)
+            self.assertIn("START", text)
+            self.assertIn(f"+ {says}", saw)
+            self.assertLessEqual(len(text), 100_000)
+            self.assertGreater(len(text), 90_000)
 
     def test_a_tool_announced_twice_is_one_call_and_late_output_does_not_replace_its_result(self):
         start = lambda args: frame("ToolCallStarted", tool_call={"id": "a", "name": "Bash", "args_preview": args})
         text, _ = transcript.handoff(transcript.fold([prompt("goal"), start("{}"), start("rm x"), frame("ToolCallCompleted", tool_call_id="a", content="FIRST"),
                                                       frame("ToolCallContent", tool_call_id="a", content="LATER")]), 100_000)
         self.assertEqual((text.count("[tool"), text.count("rm x"), "FIRST" in text, "running" in text), (1, 1, True, False))
+        content, done = (lambda text: frame("ToolCallContent", tool_call_id="a", content=text)), (lambda text: frame("ToolCallCompleted", tool_call_id="a", content=text))
+        for between in ([], [json.dumps({"seq": 2, "event": "SessionCleared"}), prompt("new")]):
+            for first in (done("OWN"), done("")):
+                s = transcript.fold([prompt("goal"), start("{}"), content("STREAMED"), first, content("AFTER"), *between, start("true"), done("")])
+                self.assertEqual(s.turns[-1].items[-1][1]["output"], "")
+        s = transcript.fold([prompt("goal"), start("{}"), content("STREAMED"), done("")])
+        self.assertEqual(s.turns[0].items[0][1]["output"], "STREAMED")
 
     def test_tool_results_and_arguments_are_not_lost(self):
         done = lambda id, out: frame("ToolCallCompleted", tool_call_id=id, is_error=False, content=out)
@@ -301,6 +315,8 @@ class Asking(unittest.TestCase):
         with self.assertRaisesRegex(ask.AskError, "usage limit"):
             ask.claude_answer(stream({"type": "result", "result": "usage limit reached", "is_error": True}), who)
         self.assertEqual(ask.claude_answer("not JSON", who), "")
+        with self.assertRaisesRegex(ask.AskError, ask.CANT_RESUME):  # as Claude Code 2 writes it
+            ask.claude_answer(stream({"type": "result", "subtype": "error_during_execution", "is_error": True, "errors": ["No conversation found with session ID: 0"]}), who)
 
     def test_a_session_that_used_a_private_folder_is_kept_from_gemini(self):
         home = Path.home()
@@ -319,8 +335,13 @@ class Asking(unittest.TestCase):
         self.assertTrue(seen("ToolCallCompleted", tool_call_id="a", content="private/a.txt: x"))
         self.assertTrue(seen("ToolCallUpdated", tool_call_id="a", args_preview="{}", prompt="Read /w/app/private/a.txt"))
         self.assertTrue(seen("BackgroundAgentCompleted", agent_id="a", status="completed", tools=[{"name": "Read", "title": "~/secret/a.txt"}]))
-        spaced = transcript.fold([prompt("goal"), *tool("t", "see /w/My Files/a.txt")])
-        self.assertTrue(ask.touched(spaced, "/w/app", [Path("/w/My Files")]))
+        spaced = [Path("/w/app/Client Data"), Path("/w/My Files"), home / "Old Work/taxes"]
+        for command in ('cat "Client Data/notes.md"', "cat Client\\ Data/notes.md", 'cd "Client Data" && ls', "cat '../My Files/a.txt'", "cat /w/My Files/a.txt",
+                        'cd .. && cat "My Files/a.txt"', 'ls "~/Old Work/taxes"', 'ls "$HOME/Old Work/taxes/a"'):
+            s = transcript.fold([prompt("goal"), frame("ToolCallStarted", tool_call={"id": "a", "name": "Bash", "args_preview": json.dumps({"command": command})})])
+            self.assertTrue(ask.touched(s, "/w/app", spaced), command)
+        s = transcript.fold([prompt("goal"), *tool("t", "Client Data is a phrase"), *tool("u", "Old Work, New Work")])
+        self.assertFalse(ask.touched(s, "/w/app", spaced))
         cleared = transcript.fold([prompt("a"), *tool("t", "~/secret/a.txt"), json.dumps({"seq": 2, "event": "SessionCleared"}), prompt("b")])
         self.assertFalse(ask.touched(cleared, "/w/app", private))
         s = transcript.fold([prompt("goal"), *tool("t", "grep: ~/secret/a.txt: SECRET")])
@@ -574,18 +595,24 @@ class Worker(unittest.TestCase):
     def test_claude_answers_from_the_transcript_when_its_own_copy_will_not_open(self):
         plugin = worker.Plugin(mock.Mock(call=mock.Mock(return_value={"sessions": [{"id": "s1", "tool": "claude", "project_path": "/w"}]})))
         history = transcript.fold([frame("AcpSessionAssigned", acp_session_id="n"), prompt("GOAL")])
-        tried = []
+        tried, why = [], ["Prompt is too long"]
 
         def run(answerer, argv, prompt, *_):
             tried.append(("--resume" in argv, "GOAL" in prompt))
             if "--resume" in argv:
-                raise ask.AskError("Prompt is too long")
+                raise ask.AskError(why[0])
             return "yes"
         with mock.patch("ask.history", return_value=history), mock.patch("ask.run", side_effect=run), mock.patch("time.sleep"), \
                 mock.patch("ask.native_saved", return_value=True), mock.patch.object(plugin, "settings", return_value=dict(worker.DEFAULTS)):
             plugin.ask("s1", {"composer": {"text": "@opus why?"}})
-        self.assertEqual(tried, [(True, False), (False, True)])
-        self.assertEqual([(e["answer"], e["saw"]) for e in plugin.exchanges["s1"]], [("yes", "the only turn")])
+            self.assertEqual(tried, [(True, False), (False, True)])
+            self.assertEqual([(e["answer"], e["saw"]) for e in plugin.exchanges["s1"]], [("yes", "the only turn")])
+            history.native_whole = True
+            for why[0] in ("No answer after 600 seconds, so I stopped it.", "Claude didn't answer: You've hit your limit"):
+                tried.clear()
+                plugin.ask("s1", {"composer": {"text": "@opus why?"}})
+                self.assertEqual((tried, plugin.exchanges["s1"][-1]["answer"]), ([(True, False)], why[0]))  # asking again wouldn't help
+                history.native_whole = True
 
     def test_what_just_finished_and_what_still_runs_are_never_pushed_out(self):
         plugin = worker.Plugin(mock.Mock(call=mock.Mock(return_value={"sessions": [{"id": "s1", "tool": "codex", "project_path": "/w"}]})))

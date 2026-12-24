@@ -230,11 +230,12 @@ class Plugin:
                 if e["state"] != "running":  # "Stop" was pressed before there was a process to end
                     ask.stop(process)
 
-            attempt = lambda: ask.run(answerer, argv, prompt, row["project_path"], settings["timeout_secs"], started)
+            attempt = lambda: ask.run(answerer, argv, prompt, row["project_path"],
+                                      max(settings["timeout_secs"] - round(time.monotonic() - began), 1), started)
             try:
                 answer, state = attempt(), "done"
-            except ask.AskError:
-                if "--resume" not in argv or e["state"] != "running":
+            except ask.AskError as error:
+                if "--resume" not in argv or e["state"] != "running" or not ask.CANT_RESUME.search(str(error)):
                     raise
                 session.native_whole = False  # Claude couldn't reopen its own copy, or it has no room left: AoE's will do
                 argv, prompt, saw = ask.build(answerer, session, row, e["question"], earlier, settings)

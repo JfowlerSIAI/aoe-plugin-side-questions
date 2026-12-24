@@ -57,7 +57,7 @@ def fold(lines):
         if event == "SessionCleared":
             # The agent no longer knows what came before, so neither should the answer.
             s = Session(model=s.model, agent=s.agent, clears=s.clears + 1)
-            tools = {}
+            tools, streamed = {}, {}
             continue
         if event == "ConversationCompacted":
             s.compacted = True
@@ -131,6 +131,7 @@ def fold(lines):
                 again.update({k: v for k, v in tool.items() if v})
             else:
                 tools[call["id"]] = tool
+                streamed.pop(call["id"], None)
                 items.append(["tool", tool])
         else:
             id = body.get("tool_call_id")
@@ -149,7 +150,8 @@ def fold(lines):
                     tool["output"] = streamed[id]
             else:
                 tool["state"] = "failed" if body.get("is_error") else "done"
-                tool["output"] = body.get("content") or streamed.pop(id, "")
+                late = streamed.pop(id, "")
+                tool["output"] = body.get("content") or late
     return s
 
 
@@ -202,7 +204,7 @@ def handoff(session, limit):
     turns = session.turns
     title = "## Summary the agent wrote when its context was compacted\n\n"
     if not turns:
-        return (title + clip(session.summary, limit - 100), "the compaction summary") if session.summary else ("", "an empty session")
+        return (title + clip(session.summary, limit - 100), "only the compaction summary") if session.summary else ("", "an empty session")
     parts = []  # (is_tool, text), in order
     for number, turn in enumerate(turns, 1):
         parts.append((False, f"## Turn {number} of {len(turns)}\n\n[user] {turn.prompt}"))
@@ -226,6 +228,9 @@ def handoff(session, limit):
     tools = [text for is_tool, text in parts if is_tool]
 
     room = limit - 300  # for the notes below
+    # When messages have to go, the summary is what is left of them, so it gets its room first.
+    kept_back = min(len(title) + len(session.summary) + 2, SUMMARY_CHARS, room // 4) if session.summary and size(said) > room else 0
+    room -= kept_back
     uncut = said
     if size(said) > room:
         longest = max(widest(said, room), MESSAGE_CHARS)
@@ -244,11 +249,10 @@ def handoff(session, limit):
     if said != [uncut[0], *uncut[len(uncut) - talk:]]:
         notes = ", long messages shortened" + notes
     first, said = said[0], said[1:]
-    room -= len(first) + 2 + size(said)
+    room += kept_back - len(first) - 2 - size(said)
     summary = ""
     if session.summary:
-        text = clip(session.summary, min(SUMMARY_CHARS, max(room // 2, 1_000)))
-        text = title + text
+        text = title + clip(session.summary, min(SUMMARY_CHARS, max(room // 2, kept_back - len(title) - 2, 1_000)))
         if len(text) + 2 <= room:
             summary = text
             room -= len(text) + 2
@@ -263,7 +267,7 @@ def handoff(session, limit):
         saw.append("the whole conversation")
     if summary:
         out.append(summary)
-        saw.append("the compaction summary")
+        saw.append("the compaction summary" if session.summary in summary else "a shortened compaction summary")
     if calls < len(tools):
         out.append(f"[... the first {len(tools) - calls} of {len(tools)} tool calls are left out below ...]")
         saw.append(f"the last {calls} of {len(tools)} tool calls")
