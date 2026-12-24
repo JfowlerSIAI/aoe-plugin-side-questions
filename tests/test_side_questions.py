@@ -335,27 +335,27 @@ class Asking(unittest.TestCase):
     def test_a_session_that_used_a_private_folder_is_kept_from_gemini(self):
         home = Path.home()
         private = [home / "secret", Path("/w/app/private")]
-        used = lambda **call: ask.touched(transcript.fold([prompt("goal"), frame("ToolCallStarted", tool_call={"id": "a", "name": "Read", **call})]), "/w/app", private)
+        used = lambda **call: ask.touched(transcript.fold([prompt("goal"), frame("ToolCallStarted", tool_call={"id": "a", "name": "Read", **call})]), private)
         for args in (f'{{"file_path": "{home}/secret/a.txt"}}', "cat ~/secret/a.txt", "ls $HOME/secret", 'ls "${HOME}/secret"', "cat private/a.txt",
                      "cat ./private/a.txt", "/w/app/private", f"ls {os.path.relpath(home / 'secret', '/w/app')}", '{"command": "cd private && cat a.txt"}',
                      "rg password private", "cat src/../private/a.txt", "cd ~ && cat secret/a.txt", "cd ../app; cat private/a.txt",
                      json.dumps({"command": "echo\ncat private/a.txt"})):
             self.assertTrue(used(args_preview=args), args)
         self.assertTrue(used(diffs=[{"path": "/w/app/private/x.py", "new_text": "x"}]))
-        for args in (f"cat {home}/secret-santa.txt", "~/secrets/a", "~/secret.txt", "/other/private/a", "ls ~", '{"description": "a private word"}'):
+        for args in (f"cat {home}/secret-santa.txt", "~/secrets/a", "~/secret.txt", "ls ~", '{"description": "a private word"}'):
             self.assertFalse(used(args_preview=args), args)
-        seen = lambda kind, **body: ask.touched(transcript.fold([prompt("goal"), frame(kind, **body)]), "/w/app", private)
+        seen = lambda kind, **body: ask.touched(transcript.fold([prompt("goal"), frame(kind, **body)]), private)
         self.assertFalse(seen("ToolCallCompleted", tool_call_id="a", content="a private word"))
         self.assertTrue(seen("ToolCallCompleted", tool_call_id="a", content="private/a.txt: x"))
         self.assertTrue(seen("ToolCallUpdated", tool_call_id="a", args_preview="{}", prompt="Read /w/app/private/a.txt"))
         self.assertTrue(seen("BackgroundAgentCompleted", agent_id="a", status="completed", tools=[{"name": "Read", "title": "~/secret/a.txt"}]))
         cleared = transcript.fold([prompt("a"), *tool("t", "~/secret/a.txt"), json.dumps({"seq": 2, "event": "SessionCleared"}), prompt("b")])
-        self.assertFalse(ask.touched(cleared, "/w/app", private))
+        self.assertFalse(ask.touched(cleared, private))
         s = transcript.fold([prompt("goal"), *tool("t", "grep: ~/secret/a.txt: SECRET")])
         with mock.patch("ask.keep_from_gemini", return_value=private), self.assertRaisesRegex(ask.AskError, "may have used"):
             ask.build(ask.Answerer("gemini", "g", "G"), s, self.row("/w/app"), "q?", [], self.SETTINGS)
 
-    def test_any_mention_of_a_private_folder_counts_unless_it_is_clearly_another(self):
+    def test_any_mention_of_a_private_folder_counts_unless_it_is_a_full_path_to_another(self):
         def ran(*commands):
             asked = [command if command.startswith("{") else json.dumps({"command": command}) for command in commands]
             return transcript.fold([prompt("goal"), *(frame("ToolCallStarted", tool_call={"id": str(i), "name": "Bash", "args_preview": text}) for i, text in enumerate(asked))])
@@ -375,19 +375,20 @@ class Asking(unittest.TestCase):
                     [f'{{"file_path": "{w}/Old Work/taxes/a"}}'], [f'{{"command": "cat a", "workdir": "{w}/Old Work/taxes"}}'], [f'{{"command": "cat taxes/a", "workdir": "{w}/Old Work"}}'],
                     ['{"command": "cat \\"../Old Work/taxes/a\\" | hea'], ["""cd "../Sam's Projects" && cat books/notes"""], ['cd -- "../Old Work"; cat taxes/a'],
                     [f'{{"workdir": "{w}/app/backend/scripts", "cmd": "cd .. && cat data/demo.json"}}'], ["cd backend && ls data"], ["cd backend", "ls data"],
-                    ["git -C backend show HEAD:data/a"], ['{"workdir": "backend", "cmd": "cat data/demo.json"}'], ["cat backend/data/demo.json"]):
-                self.assertTrue(ask.touched(ran(*commands), f"{w}/app", private), commands)
+                    ["git -C backend show HEAD:data/a"], ["cat backend/data/demo.json"], ["cat data/demo.json"], [f"sqlite3 sqlite:///{w}/app/backend/data/live.db"],
+                    [f"python3 -c \"open(Path('{w}/app/backend') / 'data' / 'x')\""], [f"node -e \"read(path.join('{w}/app', 'backend/data/x'))\""], ["node -e \"read(root + '/data/x')\""],
+                    [f"cat {w}/a*/backend/data/x"], [f"cat {w}/app/$PART/data/x"], [f"cat {w}/app/{{backend,docs}}/data/x"], [f"cat {w}/app/link/../../Old\\ Work/taxes/a"],
+                    ["gh pr view https://github.com/me/taxes/pull/1"]):
+                self.assertTrue(ask.touched(ran(*commands), private), commands)
             for commands in (
-                    ['cat "Client Database/docs.md"'], ['cat "../Old Work/taxes-guide/a"'], ['cat "../Old Work/other/a"'], ["cat docs/taxes/demo.json"], ["cat data/demo.json"],
-                    [f"cd {w}/app && ls data"], [f"cat {w}/app/frontend/data/gone.json"], [f'python3 -c "open(\'{w}/app/frontend/data/x\')"'], ["cat data.json; echo $data; x.data"],
-                    ["curl https://example.com/data/a"], [f'{{"workdir": "{w}/app", "cmd": "cd backend && ls"}}', f'{{"workdir": "{w}/app/frontend", "cmd": "cat data/demo.json"}}']):
-                self.assertFalse(ask.touched(ran(*commands), f"{w}/app", private), commands)
-            for output, private_too in (("../Old Work/taxes/a.txt:3: total", True), ("taxes/a.txt:3: total", True), ("data/demo.json: x", False), ("backend/data/a: x", True),
-                                        ("https://example.com/taxes/a", False), ("Client Data is a phrase about data and taxes", False), ("Client Data/a.txt", True)):
-                self.assertEqual(bool(ask.touched(transcript.fold([prompt("goal"), *tool("t", output)]), f"{w}/app", private)), private_too, output)
-            elsewhere = transcript.fold([prompt("goal"), frame("ToolCallStarted", tool_call={"id": "a", "name": "rg", "args_preview": json.dumps({"workdir": "backend", "cmd": "rg x"})}),
-                                         frame("ToolCallCompleted", tool_call_id="a", content="data/demo.json: x")])
-            self.assertTrue(ask.touched(elsewhere, f"{w}/app", private))  # what it returned is read from where it ran
+                    ['cat "Client Database/docs.md"'], ['cat "../Old Work/taxes-guide/a"'], ['cat "../Old Work/other/a"'], ["cat data.json; echo $data; x.data"],
+                    [f"cat {w}/app/docs/taxes/demo.json"], [f"cat {w}/app/frontend/data/gone.json"], [f"python3 -c \"open('{w}/app/frontend/data/x')\""],
+                    [f'{{"workdir": "{w}/app/frontend/data", "cmd": "cat demo.json"}}']):
+                self.assertFalse(ask.touched(ran(*commands), private), commands)
+            for output, counts in (("../Old Work/taxes/a.txt:3: total", True), ("taxes/a.txt:3: total", True), ("backend/data/a: x", True), ("Client Data/a.txt", True),
+                                   (f"{w}/app/backend/data/a", True), (f"{w}/app/frontend/data/a", False), ("https://example.com/taxes/a", False),
+                                   ("Client Data is a phrase about data and taxes", False)):
+                self.assertEqual(bool(ask.touched(transcript.fold([prompt("goal"), *tool("t", output)]), private)), counts, output)
 
     @unittest.skipUnless(shutil.which("bwrap"), "needs bubblewrap")
     def test_gemini_is_boxed_kept_under_its_message_limit_and_out_of_blocked_folders(self):
