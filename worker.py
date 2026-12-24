@@ -16,6 +16,7 @@ FOLLOW_UPS = 5  # earlier exchanges a new question sees
 PANE_BYTES = 60_000  # the host's cap is 64 KiB
 STORED_SESSIONS = 60  # the host's cap is 64 keys
 DRAFT_CHARS = 4_000
+WHERE = "Answers are in the Side questions pane. Open it from the small arrow at the top right."
 HELP = (
     "Type a question in the message box, then press **Ask aside** instead of Send. The session never sees it.\n\n"
     "Start with a name to choose who answers: `@astra does this approach make sense?` "
@@ -131,7 +132,7 @@ class Plugin:
                                           "default_location": "right"})
 
     def push_status(self, sid, text=None, tone="info"):
-        self.set_ui("composer-status", "status", sid, {"text": text, "tone": tone} if text else None)
+        self.set_ui("composer-status", "status", sid, {"text": text, "tone": tone, "tooltip": WHERE} if text else None)
 
     def render(self, sid):
         with self.lock:

@@ -18,7 +18,7 @@ Ask a question about a structured session while it works, and pick which model a
 | `@neon`, `@carbon`, `@gemini-4-neon-xhigh`, `@gemini` | That Gemini model, through Google's `agy` command |
 | a name you add | Any other model with a command-line tool (built-in names come first) |
 
-Any of them can answer in any structured session: `@neon` in a Codex session, `@opus` in a Gemini one. Codex and Gemini models use the **Reasoning effort** setting (medium by default) unless the name you type includes a level. New Codex and Gemini models work as soon as `codex` and `agy` list them.
+Any of them can answer in any structured session: `@neon` in a Codex session, `@opus` in a Gemini one. Codex and Gemini models use the **Reasoning effort** setting (medium by default) unless the name you type includes a level. Claude models use the effort level in your own Claude Code settings. New Codex and Gemini models work as soon as `codex` and `agy` list them.
 
 To add another model, put a line in the **Other models** setting, as `name = command`. The command gets the question and transcript on standard input and prints its answer. For example, `qwen = ollama run --hidethinking qwen3` makes `@qwen` work. If the model has a small context window, lower the **Transcript size limit**, or its tool may quietly drop part of the transcript.
 
