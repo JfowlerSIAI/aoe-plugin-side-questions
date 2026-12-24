@@ -196,6 +196,10 @@ def newest(texts, room):
     return count
 
 
+SKIPPED_MESSAGES = "[... the next {} messages are left out ...]"
+SKIPPED_CALLS = "[... the first {} of {} tool calls are left out below ...]"
+
+
 def handoff(session, limit):
     """Return (text, what_it_saw): everything the user and the agent said, then the newest tool calls that fit.
 
@@ -227,8 +231,10 @@ def handoff(session, limit):
     said = [text for is_tool, text in parts if not is_tool]
     tools = [text for is_tool, text in parts if is_tool]
 
-    # Leave room for the notes below: one when every message fits, more when they don't.
-    room = limit - (100 if size(said) <= limit - 100 else 300)
+    # Sizes count two characters after every part, and the last part has none. The two notes below need room too.
+    room = limit + 2 - (size([SKIPPED_CALLS.format(len(tools), len(tools))]) if tools else 0)
+    if size(said) > room:
+        room -= size([SKIPPED_MESSAGES.format(len(said))])
     # When messages have to go, the summary is what is left of them, so it gets its room first.
     kept_back = min(len(title) + len(session.summary) + 2, SUMMARY_CHARS, room // 4) if session.summary and size(said) > room else 0
     room -= kept_back
@@ -253,8 +259,9 @@ def handoff(session, limit):
     room += kept_back - len(first) - 2 - size(said)
     summary = ""
     if session.summary:
-        text = title + clip(session.summary, min(SUMMARY_CHARS, max(room // 2, kept_back - len(title) - 2, 1_000)))
-        if len(text) + 2 <= room:
+        left = room - len(title) - 2
+        text = title + clip(session.summary, min(SUMMARY_CHARS, max(room // 2, kept_back - len(title) - 2, min(left, 1_000))))
+        if left >= min(len(session.summary), 200):
             summary = text
             room -= len(text) + 2
     calls = newest(tools, room)
@@ -262,7 +269,7 @@ def handoff(session, limit):
     out, saw = [first], []
     others = sum(not is_tool for is_tool, _ in parts) - 1
     if talk < others:
-        out.append(f"[... the next {others - talk} messages are left out ...]")
+        out.append(SKIPPED_MESSAGES.format(others - talk))
         saw.append(f"the first prompt + the last {talk} of {others} other messages")
     else:
         saw.append("the whole conversation")
@@ -272,7 +279,7 @@ def handoff(session, limit):
     elif session.summary:
         notes += ", no room for the compaction summary"
     if calls < len(tools):
-        out.append(f"[... the first {len(tools) - calls} of {len(tools)} tool calls are left out below ...]")
+        out.append(SKIPPED_CALLS.format(len(tools) - calls, len(tools)))
         saw.append(f"the last {calls} of {len(tools)} tool calls")
     skip = {False: others - talk, True: len(tools) - calls}
     said, tools = iter(said), iter(tools[len(tools) - calls:])

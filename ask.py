@@ -168,62 +168,57 @@ def strings(value, key=""):
     elif isinstance(value, str):
         try:
             inner = json.loads(value) if value.startswith("{") else None
-        except ValueError:  # cut short
-            inner, value = None, value.replace('\\"', '"')
+        except ValueError:
+            inner = None
         if isinstance(inner, dict):
             yield from strings(inner, key)
         else:
             yield key, value.replace("\\n", " ").replace("${HOME}", str(Path.home())).replace("$HOME", str(Path.home()))
 
 
-SHELL_WORD = r"""(?:"(?:\\.|[^"\\])*"|'[^']*'|\\.|[^\s"'\\;|&<>()`])+"""
-CD = re.compile(rf"(?<![\w-])cd\s+({SHELL_WORD})", re.DOTALL)
-QUOTED = re.compile(r"""(?=(["'`])([^\n]*?)\1)""")
-PLAIN = re.compile(r"[^\s\"'`=:;,|&<>(){}\[\]\\]+")
-
-
-def paths_in(text):
-    """What could be a path in a command or an argument: all of it, each word, each word as a shell reads it, and each quoted part."""
-    as_typed = [re.sub(r"""\\(.)|["']""", lambda m: m[1] or "", word, flags=re.DOTALL) for word in re.findall(SHELL_WORD, text, re.DOTALL)]
-    return [text.strip(), *as_typed, *(inside for _, inside in QUOTED.findall(text)), *PLAIN.findall(text)]
+URL = re.compile(r"\b(?!file:)[a-z]+://\S+")
+PATH = re.compile(r"[^\s\"'`=:;,|&<>(){}\[\]]+")
+MOVE = re.compile(r"(?<![\w.-])(?:cd|pushd|popd|-C|--cwd|--directory)(?![\w-])[\s=]*[\"']?([^\s\"';&|)]*)")
 
 
 def touched(session, cwd, private):
-    """The first private folder that a tool call or background agent in this session names, in what it was asked or what it got."""
-    names = {folder.name for folder in private}
-    here = last = os.path.realpath(cwd)
-    at = lambda base, path: os.path.normpath(os.path.join(base, os.path.expanduser(path)))
-    visited = {here: None}  # every folder a command changed to: a later one can name a file from there
-    spaced = {}  # what to look for in plain text, where a path with a space or the like in it can't be told from the words around it
-    for folder in private:
-        if not PLAIN.fullmatch(str(folder)):
-            near = os.path.relpath(folder, here)
-            ways = [str(folder), str(folder).replace(str(Path.home()), "~", 1), near if "/" in near else f"{near}/"]
-            ways += [] if PLAIN.fullmatch(folder.name) else [f"{folder.name}/"]
-            spaced[folder] = (re.compile("|".join(re.escape(way) + ("" if way.endswith("/") else r"(?![\w-])") for way in ways)),
-                              None if PLAIN.fullmatch(folder.name) else re.compile(rf"(?<![\w-]){re.escape(folder.name)}(?![\w-])"))
+    """The first private folder that a tool call or background agent in this session may have used.
+
+    Where a shell command ends up can't be worked out reliably, so any mention of a folder's name counts, unless it is part of
+    a path that is clearly somewhere else. In what a tool returned, only a mention that is part of a path counts.
+    """
+    if not private:
+        return None
+    names = "|".join(re.escape(name) for name in sorted({folder.name for folder in private}, key=len, reverse=True))
+    mention = re.compile(rf"(?<![\w.$-])(?:{names})(?![\w-]|\.\w)")
+    here = shell = os.path.realpath(cwd)  # where a command runs if it doesn't say, or None once one has changed folder
+    places = {}  # the same for each tool call, because what it returned comes in a later record
     for record in session.work:
-        texts = list(strings(record))
-        asked = [text for key, text in texts if key not in (*RESULTS, "description")]
-        for text in asked:
-            for target in CD.findall(text) if "cd" in text else ():
-                target = paths_in(target)[1]
-                visited[at(here, target)] = None
-                visited[last := at(last, target)] = None
-        if not any(name in text.replace("\\", "") for _, text in texts for name in names):
-            continue
-        words = [word for text in asked for word in paths_in(text)]
-        bases = [*visited, *(at(here, word) for word in [w for w in words if w.startswith(("/", "~"))][:50])]
-        words += [word for key, text in texts if key in RESULTS for word in PLAIN.findall(text) if "/" in word]
-        for word in {word for word in words if not names.isdisjoint(word.split("/"))}:
-            for path in {at(base, word) for base in bases}:
-                for folder in private:
-                    if path == str(folder) or path.startswith(f"{folder}/"):
-                        return folder
-        for folder, (anywhere, name) in spaced.items():
-            if any(anywhere.search(text.replace("\\", "")) for _, text in texts) or (
-                    name and any(name.search(text.replace("\\", "")) for text in asked)):
-                return folder
+        texts = [(key, text.replace("\\", "")) for key, text in strings(record) if key != "description"]
+        id = record.get("tool_call_id") or (record.get("tool_call") or {}).get("id")
+        named = next((os.path.realpath(os.path.join(here, os.path.expanduser(text))) for key, text in texts if key in ("workdir", "cwd")), None)
+        place = named or places.get(id, shell)
+        if any(os.path.expanduser(target) != place for key, text in texts if key not in RESULTS for target in MOVE.findall(text)):
+            place, shell = None, shell if named else None
+        places[id] = place
+        for key, text in texts:
+            if not mention.search(text):
+                continue
+            text, returned = URL.sub(" ", text), key in RESULTS
+            words = [word.span() for word in PATH.finditer(text)]
+            for found in mention.finditer(text):
+                if returned and "/" not in (text[found.start() - 1:found.start()], text[found.end():found.end() + 1]):
+                    continue
+                start, end = next(((a, b) for a, b in words if a <= found.start() and found.end() <= b), (0, 0))
+                word = os.path.expanduser(text[start:end])  # empty if the name has a space in it
+                path = os.path.realpath(os.path.join(place or here, re.sub("^/+", "/", word)))
+                if word.startswith("/"):  # a full path, and not the rest of one that began with a variable or another quoted part
+                    elsewhere = returned or re.search(r"(^|[\s=:;,|&<>(\[{])[\"'`]?$", text[max(start - 2, 0):start])
+                else:
+                    elsewhere = word and place and os.path.exists(path)
+                inside = next((folder for folder in private if path == str(folder) or path.startswith(f"{folder}/")), None)
+                if inside or not elsewhere:
+                    return inside or next(folder for folder in private if folder.name == found[0])
     return None
 
 
@@ -321,7 +316,7 @@ def build(answerer, session, row, question, earlier, settings):
     if answerer.tool == "gemini":
         private = keep_from_gemini(row, settings["gemini_blocked_folders"])
         if folder := touched(session, cwd, private):
-            raise AskError(f"Not sent: this session has used `{folder}`, which your settings keep from Gemini, so its transcript may quote it.")
+            raise AskError(f"Not sent: this session may have used `{folder}`, which your settings keep from Gemini, so its transcript could quote it.")
     resume = (answerer.tool == "claude" and (session.agent or row["tool"]) == "claude" and session.native_whole
               and native_saved(session.native_id))
     if resume:
