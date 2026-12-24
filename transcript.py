@@ -227,7 +227,8 @@ def handoff(session, limit):
     said = [text for is_tool, text in parts if not is_tool]
     tools = [text for is_tool, text in parts if is_tool]
 
-    room = limit - 300  # for the notes below
+    # Leave room for the notes below: one when every message fits, more when they don't.
+    room = limit - (100 if size(said) <= limit - 100 else 300)
     # When messages have to go, the summary is what is left of them, so it gets its room first.
     kept_back = min(len(title) + len(session.summary) + 2, SUMMARY_CHARS, room // 4) if session.summary and size(said) > room else 0
     room -= kept_back
@@ -268,6 +269,8 @@ def handoff(session, limit):
     if summary:
         out.append(summary)
         saw.append("the compaction summary" if session.summary in summary else "a shortened compaction summary")
+    elif session.summary:
+        notes += ", no room for the compaction summary"
     if calls < len(tools):
         out.append(f"[... the first {len(tools) - calls} of {len(tools)} tool calls are left out below ...]")
         saw.append(f"the last {calls} of {len(tools)} tool calls")

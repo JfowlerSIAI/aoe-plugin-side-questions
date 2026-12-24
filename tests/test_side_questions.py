@@ -189,6 +189,16 @@ class Transcript(unittest.TestCase):
             self.assertIn(f"+ {says}", saw)
             self.assertLessEqual(len(text), 100_000)
             self.assertGreater(len(text), 90_000)
+        # A conversation that fits is all there, even when that leaves no room for the summary.
+        for spare in range(110, 1_500, 50):
+            said = [line for i in range(10) for line in (prompt(f"q{i}"), frame("AgentMessageChunk", text=f"MARK{i} " + "y" * 1_900, message_id=str(i)))]
+            base = len(transcript.handoff(transcript.fold(said), 10**6)[0])
+            text, saw = transcript.handoff(transcript.fold([*said, *tool("t", "z" * 9_000), summary("1", "s" * 6_000)]), base + spare)
+            self.assertEqual(sum(f"MARK{i} " in text for i in range(10)), 10, spare)
+            self.assertIn("the whole conversation", saw)
+            self.assertIn("compaction summary", saw)
+            self.assertNotIn("messages shortened", saw)
+            self.assertLessEqual(len(text), base + spare)
 
     def test_a_tool_announced_twice_is_one_call_and_late_output_does_not_replace_its_result(self):
         start = lambda args: frame("ToolCallStarted", tool_call={"id": "a", "name": "Bash", "args_preview": args})
@@ -315,8 +325,9 @@ class Asking(unittest.TestCase):
         with self.assertRaisesRegex(ask.AskError, "usage limit"):
             ask.claude_answer(stream({"type": "result", "result": "usage limit reached", "is_error": True}), who)
         self.assertEqual(ask.claude_answer("not JSON", who), "")
-        with self.assertRaisesRegex(ask.AskError, ask.CANT_RESUME):  # as Claude Code 2 writes it
-            ask.claude_answer(stream({"type": "result", "subtype": "error_during_execution", "is_error": True, "errors": ["No conversation found with session ID: 0"]}), who)
+        for error in ("No conversation found with session ID: 0", "Failed to resume session"):  # as Claude Code 2 writes them
+            with self.assertRaisesRegex(ask.AskError, ask.CANT_RESUME):
+                ask.claude_answer(stream({"type": "result", "subtype": "error_during_execution", "is_error": True, "errors": [error]}), who)
 
     def test_a_session_that_used_a_private_folder_is_kept_from_gemini(self):
         home = Path.home()
@@ -340,8 +351,20 @@ class Asking(unittest.TestCase):
                         'cd .. && cat "My Files/a.txt"', 'ls "~/Old Work/taxes"', 'ls "$HOME/Old Work/taxes/a"'):
             s = transcript.fold([prompt("goal"), frame("ToolCallStarted", tool_call={"id": "a", "name": "Bash", "args_preview": json.dumps({"command": command})})])
             self.assertTrue(ask.touched(s, "/w/app", spaced), command)
+        ran = lambda *commands: transcript.fold([prompt("goal"), *(frame("ToolCallStarted", tool_call={
+            "id": str(i), "name": "Bash", "args_preview": command if command.startswith("{") else json.dumps({"command": command})}) for i, command in enumerate(commands))])
+        above = [Path("/w/Old Work/taxes")]  # the space is in the folder it sits in
+        for commands in (['cd "../Old Work/taxes" && cat notes'], ['rg total "../Old Work/taxes"'], ["cat ../Old\\ Work/taxes/a"], ['cat "../Old Work"/taxes/a'],
+                         ['cd "../Old Work" && cat taxes/a'], ['cd ..; cd "Old Work"; cat taxes/a'], ['cd "/w/Old Work"', "cat taxes/a"], ["echo don't; cat '../Old Work/taxes/a'"],
+                         ['{"file_path": "/w/Old Work/taxes/a"}'], ['{"command": "cat a", "workdir": "/w/Old Work/taxes"}'], ['{"command": "cat taxes/a", "workdir": "/w/Old Work"}'],
+                         ['{"command": "cat \\"../Old Work/taxes/a\\" | hea']):
+            self.assertTrue(ask.touched(ran(*commands), "/w/app", above), commands)
+        self.assertTrue(ask.touched(ran("cd ..", "cat private/a.txt"), "/w/app", [Path("/w/private")]))  # a shell stays where it went
+        self.assertTrue(ask.touched(transcript.fold([prompt("goal"), *tool("t", "../Old Work/taxes/a.txt:3: total")]), "/w/app", above))
+        for command in ('cat "Client Database/docs.md"', 'cat "../Old Work/taxes-guide/a"', 'cat "../Old Work/other/a"', "cat taxes/a", 'cd "../New Work" && cat taxes/a'):
+            self.assertFalse(ask.touched(ran(command), "/w/app", [*spaced, *above]), command)
         s = transcript.fold([prompt("goal"), *tool("t", "Client Data is a phrase"), *tool("u", "Old Work, New Work")])
-        self.assertFalse(ask.touched(s, "/w/app", spaced))
+        self.assertFalse(ask.touched(s, "/w/app", [*spaced, *above]))
         cleared = transcript.fold([prompt("a"), *tool("t", "~/secret/a.txt"), json.dumps({"seq": 2, "event": "SessionCleared"}), prompt("b")])
         self.assertFalse(ask.touched(cleared, "/w/app", private))
         s = transcript.fold([prompt("goal"), *tool("t", "grep: ~/secret/a.txt: SECRET")])

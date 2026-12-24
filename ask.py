@@ -21,7 +21,7 @@ GEMINI_RULES = {"permissions": {"allow": [], "deny": ["command(*)", "write_file(
 GEMINI_NOTE = " You can't run commands or use the web here. Read files with your file tools."
 # agy 1.6.4 drops everything past 192,000 characters of a message, without saying so.
 GEMINI_PROMPT_BYTES = 188_000
-CANT_RESUME = re.compile(r"no conversation found|prompt is too long|context (window|limit|length)", re.IGNORECASE)  # what Claude Code says
+CANT_RESUME = re.compile(r"no conversation found|failed to resume|prompt is too long|context (window|limit|length)", re.IGNORECASE)  # what Claude Code says
 RESULTS = ("content", "output", "new_text", "old_text", "result", "last_text", "text")  # what a tool returned, not what it was asked
 NAME = r"[\w.\-:]{0,60}\w"
 
@@ -168,44 +168,61 @@ def strings(value, key=""):
     elif isinstance(value, str):
         try:
             inner = json.loads(value) if value.startswith("{") else None
-        except ValueError:
-            inner = None
+        except ValueError:  # cut short
+            inner, value = None, value.replace('\\"', '"')
         if isinstance(inner, dict):
             yield from strings(inner, key)
         else:
             yield key, value.replace("\\n", " ").replace("${HOME}", str(Path.home())).replace("$HOME", str(Path.home()))
 
 
+SHELL_WORD = r"""(?:"(?:\\.|[^"\\])*"|'[^']*'|\\.|[^\s"'\\;|&<>()`])+"""
+CD = re.compile(rf"(?<![\w-])cd\s+({SHELL_WORD})", re.DOTALL)
+QUOTED = re.compile(r"""(?=(["'`])([^\n]*?)\1)""")
+PLAIN = re.compile(r"[^\s\"'`=:;,|&<>(){}\[\]\\]+")
+
+
+def paths_in(text):
+    """What could be a path in a command or an argument: all of it, each word, each word as a shell reads it, and each quoted part."""
+    as_typed = [re.sub(r"""\\(.)|["']""", lambda m: m[1] or "", word, flags=re.DOTALL) for word in re.findall(SHELL_WORD, text, re.DOTALL)]
+    return [text.strip(), *as_typed, *(inside for _, inside in QUOTED.findall(text)), *PLAIN.findall(text)]
+
+
 def touched(session, cwd, private):
     """The first private folder that a tool call or background agent in this session names, in what it was asked or what it got."""
     names = {folder.name for folder in private}
-    split = re.compile(r"[^\s\"'`=:;,|&<>(){}\[\]\\]+")
+    here = last = os.path.realpath(cwd)
+    at = lambda base, path: os.path.normpath(os.path.join(base, os.path.expanduser(path)))
+    visited = {here: None}  # every folder a command changed to: a later one can name a file from there
+    spaced = {}  # what to look for in plain text, where a path with a space or the like in it can't be told from the words around it
+    for folder in private:
+        if not PLAIN.fullmatch(str(folder)):
+            near = os.path.relpath(folder, here)
+            ways = [str(folder), str(folder).replace(str(Path.home()), "~", 1), near if "/" in near else f"{near}/"]
+            ways += [] if PLAIN.fullmatch(folder.name) else [f"{folder.name}/"]
+            spaced[folder] = (re.compile("|".join(re.escape(way) + ("" if way.endswith("/") else r"(?![\w-])") for way in ways)),
+                              None if PLAIN.fullmatch(folder.name) else re.compile(rf"(?<![\w-]){re.escape(folder.name)}(?![\w-])"))
     for record in session.work:
         texts = list(strings(record))
+        asked = [text for key, text in texts if key not in (*RESULTS, "description")]
+        for text in asked:
+            for target in CD.findall(text) if "cd" in text else ():
+                target = paths_in(target)[1]
+                visited[at(here, target)] = None
+                visited[last := at(last, target)] = None
         if not any(name in text.replace("\\", "") for _, text in texts for name in names):
             continue
-        asked = [text for key, text in texts if key not in (*RESULTS, "description")]
-        words = [word for text in asked for word in split.findall(text)]
-        # A command can name a file from the project's folder, or from one it changes to.
-        bases = [os.path.realpath(cwd)]
-        bases += [os.path.normpath(os.path.join(bases[0], os.path.expanduser(word))) for word in
-                  [w for w in words if w.startswith(("/", "~"))][:50] + [w for text in asked for w in re.findall(r"\bcd\s+([^\s;&|\"']+)", text)]]
-        words += [word for key, text in texts if key in RESULTS for word in split.findall(text) if "/" in word]
+        words = [word for text in asked for word in paths_in(text)]
+        bases = [*visited, *(at(here, word) for word in [w for w in words if w.startswith(("/", "~"))][:50])]
+        words += [word for key, text in texts if key in RESULTS for word in PLAIN.findall(text) if "/" in word]
         for word in {word for word in words if not names.isdisjoint(word.split("/"))}:
-            for path in {Path(os.path.normpath(os.path.join(base, os.path.expanduser(word)))) for base in bases}:
+            for path in {at(base, word) for base in bases}:
                 for folder in private:
-                    if path.is_relative_to(folder):
+                    if path == str(folder) or path.startswith(f"{folder}/"):
                         return folder
-        for folder in private:
-            if split.fullmatch(str(folder)):
-                continue
-            # A space or the like in its path, which the split above takes apart. Its name anywhere in what was asked is enough.
-            near = os.path.relpath(folder, bases[0])
-            ways = [str(folder), str(folder).replace(str(Path.home()), "~", 1), f"{near}/", f"{folder.name}/"]
-            if split.fullmatch(folder.name):
-                ways.pop()
-            if any(way in text.replace("\\", "") for _, text in texts for way in ways) or (
-                    not split.fullmatch(folder.name) and any(folder.name in text.replace("\\", "") for text in asked)):
+        for folder, (anywhere, name) in spaced.items():
+            if any(anywhere.search(text.replace("\\", "")) for _, text in texts) or (
+                    name and any(name.search(text.replace("\\", "")) for text in asked)):
                 return folder
     return None
 
