@@ -153,8 +153,10 @@ class Transcript(unittest.TestCase):
         sent = lambda *lines: transcript.handoff(transcript.fold([prompt("goal"), *lines]), 100_000)[0]
         ask_user = lambda nonce, **asked: frame("ElicitationRequested", elicitation={"nonce": nonce, "message": "Set up", **asked})
         both = [{"value": "p", "label": "Postgres", "preview": "PREVIEW"}, {"value": "s", "label": "SQLite"}]
-        text = sent(ask_user("n", questions=[{"field_key": "a", "title": "Production?", "options": both}, {"field_key": "b", "title": "Local?", "options": both, "kind": "multi_select", "min_items": 1, "max_items": 2},
-                                             {"field_key": "region", "options": []}]))
+        text = sent(ask_user("n", questions=[{"field_key": "a", "title": "Production?", "options": both}, {"field_key": "b", "title": "Local?", "options": both, "kind": "multi_select", "min_items": None, "max_items": 2, "required": True},
+                                             {"field_key": "region", "options": [], "required": False},
+                                             {"field_key": "c", "title": "Extras?", "options": both[1:], "kind": "multi_select", "required": False}]))
+        self.assertIn("region\n(answer, or skip it)\nExtras?\n(pick any, or skip it)\n- SQLite", text)
         self.assertIn("Set up\nProduction?\n(pick one)\n- Postgres\n  PREVIEW\n- SQLite\nLocal?\n(pick any, at least 1, at most 2)\n- Postgres\n  PREVIEW\n- SQLite\nregion", text)
         self.assertNotIn("answered", text)
         text = sent(ask_user("n", mode="url", url="https://example.com/?code=SECRET", questions=[]), frame("ElicitationResolved", nonce="n", outcome="Declined"))

@@ -57,11 +57,12 @@ def question_text(asked):
     for question in asked.get("questions") or []:
         title = question.get("title") or question.get("field_key") or ""
         lines += [text for text in (title, question.get("description")) if text and [text] != lines[-1:]]  # often the message again
+        skip = "" if question.get("required", True) else ", or skip it"
         if question.get("kind") == "multi_select":
-            least, most = question.get("min_items"), question.get("max_items")
-            lines.append("(pick any" + (f", at least {least}" if least else "") + (f", at most {most}" if most else "") + ")")
-        elif question.get("options"):
-            lines.append("(pick one)")
+            least, most = question.get("min_items") or (0 if skip else 1), question.get("max_items")
+            lines.append("(pick any" + (f", at least {least}" if least else "") + (f", at most {most}" if most else "") + skip + ")")
+        elif question.get("options") or skip:
+            lines.append(f"({'pick one' if question.get('options') else 'answer'}{skip})")
         lines += [option_text(option.get("label") or option.get("value"), option.get("description"), option.get("preview")) for option in question.get("options") or []]
     return "\n".join(["[asks the user]", *lines])
 
