@@ -10,7 +10,7 @@ import uuid
 
 import ask
 
-DEFAULTS = {"effort": "medium", "context_chars": 300_000, "timeout_secs": 600}
+DEFAULTS = {"effort": "medium", "context_chars": 300_000, "timeout_secs": 600, "custom": [], "gemini_blocked_folders": []}
 SKIP = ["archived", "snoozed", "trashed"]
 KEEP = 20  # exchanges per session
 FOLLOW_UPS = 5  # earlier exchanges a new question sees
@@ -20,6 +20,7 @@ DRAFT_CHARS = 4_000
 HELP = (
     "Type a question in the message box, then press **Ask aside** instead of Send. The session never sees it.\n\n"
     "Start with a name to choose who answers: `@astra does this approach make sense?` "
+    "Claude, Codex and Gemini models work in any session: `@opus`, `@astra`, `@neon` and so on. "
     "Without one, the session's own model answers."
 )
 
@@ -100,7 +101,7 @@ class Plugin:
 
     def push_button(self, sid, draft=None):
         payload = {"label": "Ask aside", "method": "side.ask", "icon": "message-circle-question",
-                   "tooltip": "Ask this as a side question. The session won't see it. Start with @astra, @opus, ... to choose who answers."}
+                   "tooltip": "Ask this as a side question. The session won't see it. Start with @astra, @opus, @neon, ... to choose who answers."}
         self.set_ui("composer-action", "ask", sid, {**payload, "draft_operation": draft} if draft else payload)
 
     def edit_draft(self, sid, kind, text):
@@ -176,7 +177,7 @@ class Plugin:
             row = self.rows[sid]
             settings = self.settings()
             session = ask.history(sid)
-            answerer = ask.resolve(name, row["tool"], session.model)
+            answerer = ask.resolve(name, row["tool"], session.model, settings)
             argv, prompt, saw = ask.build(answerer, session, row["tool"], e["question"], earlier,
                                           row["project_path"], settings, out_file)
             with self.lock:
@@ -188,7 +189,7 @@ class Plugin:
                 if e["state"] != "running":  # "Stop" was pressed before there was a process to end
                     ask.stop(process)
 
-            answer, state = ask.run(argv, prompt, row["project_path"], settings["timeout_secs"], out_file, started), "done"
+            answer, state = ask.run(answerer, argv, prompt, row["project_path"], settings["timeout_secs"], out_file, started), "done"
         except ask.AskError as error:
             answer, state = str(error), "failed"
         except Exception as error:  # The pane must never be left saying "Answering".

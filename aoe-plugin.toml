@@ -1,6 +1,6 @@
 id = "jfowlersiai.side-questions"
 name = "Side questions"
-version = "0.1.0"
+version = "0.2.0"
 api_version = 32
 aoe_version = ">=1.30.0, <2.0.0"
 description = "Ask a side question about a structured session, and pick which model answers, without touching the session."
@@ -34,8 +34,8 @@ lazy = true
 
 [[settings]]
 key = "effort"
-label = "Codex reasoning effort"
-description = "Effort for side questions a Codex model answers. Lower is faster."
+label = "Reasoning effort"
+description = "Effort for side questions a Codex or Gemini model answers. Lower is faster."
 type = "select"
 options = ["low", "medium", "high", "xhigh"]
 default = "medium"
@@ -56,3 +56,15 @@ type = "integer"
 default = 600
 min = 30
 max = 3600
+
+[[settings]]
+key = "gemini_blocked_folders"
+label = "Folders Gemini can't be asked about"
+description = "A session in one of these folders, or below it, is never sent to Gemini. One folder per line."
+type = "string_list"
+
+[[settings]]
+key = "custom"
+label = "Other models"
+description = "One per line, as name = command. The command gets the question and transcript on stdin and prints the answer. It can't change files."
+type = "string_list"

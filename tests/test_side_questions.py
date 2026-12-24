@@ -1,5 +1,6 @@
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -55,7 +56,12 @@ class Transcript(unittest.TestCase):
 
 
 class Asking(unittest.TestCase):
-    MODELS = staticmethod(lambda: ["gpt-6.3-astra", "gpt-6.2-astra", "gpt-6.2-sol"])
+    CODEX = staticmethod(lambda: ["gpt-6.3-astra", "gpt-6.2-astra", "gpt-6.2-sol"])
+    GEMINI = staticmethod(lambda: {"neon": {"high": "gemini-4-neon-high", "medium": "gemini-4-neon-medium"}})
+    SETTINGS = {"context_chars": 300_000, "effort": "medium", "custom": ["Mine = my-model --fast"], "gemini_blocked_folders": ["/private"]}
+
+    def resolve(self, name, session_tool, session_model):
+        return ask.resolve(name, session_tool, session_model, self.SETTINGS, self.CODEX, self.GEMINI)
 
     def test_who_is_asked(self):
         self.assertEqual(ask.parse("/btw @Astra does this\nmake sense?"), ("astra", "does this\nmake sense?"))
@@ -63,17 +69,17 @@ class Asking(unittest.TestCase):
         self.assertEqual(ask.parse("@src/app.py what is this?"), ("", "@src/app.py what is this?"))
         cases = [("astra", "claude", "fable", "codex", "gpt-6.3-astra"), ("opus", "codex", "gpt-6.2-sol", "claude", "opus"),
                  ("", "claude", "fable", "claude", "fable"), ("", "claude", "default", "claude", ""),
-                 ("", "codex", "gpt-6.2-sol", "codex", "gpt-6.2-sol")]
+                 ("", "codex", "gpt-6.2-sol", "codex", "gpt-6.2-sol"), ("neon", "codex", "gpt-6.2-sol", "gemini", "gemini-4-neon-medium"),
+                 ("gemini-4-neon-high", "claude", "fable", "gemini", "gemini-4-neon-high"), ("mine", "opencode", "", "custom", "my-model --fast")]
         for name, session_tool, session_model, tool_name, model in cases:
-            got = ask.resolve(name, session_tool, session_model, self.MODELS)
+            got = self.resolve(name, session_tool, session_model)
             self.assertEqual((got.tool, got.model), (tool_name, model), name)
-        with self.assertRaisesRegex(ask.AskError, "@astra"):
-            ask.resolve("nobody", "claude", "fable", self.MODELS)
+        with self.assertRaisesRegex(ask.AskError, "@astra.*@neon.*@mine"):
+            self.resolve("nobody", "claude", "fable")
 
     def test_every_answerer_is_read_only_and_only_claude_resumes_a_claude_session(self):
         s = transcript.fold([frame("AcpSessionAssigned", acp_session_id="native"), prompt("goal")])
-        settings = {"context_chars": 50_000, "effort": "medium"}
-        build = lambda who, session_tool: ask.build(who, s, session_tool, "q?", [], "/w", settings, "/o")
+        build = lambda who, session_tool: ask.build(who, s, session_tool, "q?", [], "/w", self.SETTINGS, "/o")
         argv, text, saw = build(ask.Answerer("codex", "gpt-6.3-astra", "Astra"), "claude")
         self.assertEqual(argv[argv.index("--sandbox") + 1], "read-only")
         self.assertIn("--ignore-user-config", argv)
@@ -86,6 +92,30 @@ class Asking(unittest.TestCase):
         argv, text, _ = build(ask.Answerer("claude", "opus", "Opus"), "codex")
         self.assertNotIn("--resume", argv)
         self.assertIn("goal", text)
+
+    @unittest.skipUnless(shutil.which("bwrap"), "needs bubblewrap")
+    def test_gemini_is_boxed_kept_under_its_message_limit_and_out_of_blocked_folders(self):
+        s = transcript.fold([prompt("GOAL"), *(line for i in range(400) for line in tool(f"t{i}", "é" * 2_000)), prompt("last")])
+        build = lambda cwd: ask.build(ask.Answerer("gemini", "g", "G"), s, "codex", "THE QUESTION", [], cwd, self.SETTINGS, "/o")
+        argv, message, saw = build("/w")
+        text = json.loads(message)["message"]["content"]
+        self.assertLessEqual(len(text.encode()), ask.GEMINI_PROMPT_BYTES)
+        self.assertGreater(len(text.encode()), 150_000)
+        self.assertTrue("GOAL" in text and text.endswith("THE QUESTION"))
+        self.assertEqual((argv[0], argv[argv.index("agy") + 1]), ("bwrap", "--no-server"))
+        self.assertIn("write_file(*)", argv[argv.index("--settings") + 1])
+        self.assertNotIn("--bind", argv)
+        with self.assertRaisesRegex(ask.AskError, "/private"):
+            build("/private/project")
+
+    @unittest.skipUnless(shutil.which("bwrap"), "needs bubblewrap")
+    def test_a_custom_command_answers_from_stdin_and_cannot_write(self):
+        s = transcript.fold([prompt("GOAL")])
+        with tempfile.TemporaryDirectory() as cwd:
+            who = ask.Answerer("custom", "sh -c 'grep -o GOAL; echo x > made.txt || echo refused'", "mine")
+            argv, text, _ = ask.build(who, s, "pi", "q?", [], cwd, self.SETTINGS, "/o")
+            self.assertEqual(ask.run(who, argv, text, cwd, 10, "/o"), "GOAL\nrefused")
+            self.assertEqual(os.listdir(cwd), [])
 
 
 class Worker(unittest.TestCase):
