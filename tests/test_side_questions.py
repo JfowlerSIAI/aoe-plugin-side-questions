@@ -132,6 +132,23 @@ class Transcript(unittest.TestCase):
         for part in ("FIX LINE 3", "[user] Which DB?: Postgres", "plan.png", "NEW", "[tool, failed] Edit", "STREAMED", "[tool, stopped] Sleep"):
             self.assertIn(part, text)
 
+    def test_what_the_agent_is_waiting_for_and_what_others_told_it_are_sent(self):
+        asked = {"nonce": "n", "message": "Which one?", "mode": "form", "questions": [{"field_key": "q", "title": "Which one?", "options": [
+            {"value": "a", "label": "Postgres", "description": "the usual"}, {"value": "b", "label": "SQLite"}]}]}
+        plan = "PLAN " * 2_000 + "THE END"
+        step = lambda status: frame("PlanUpdated", plan={"plan_id": "p", "version": 1, "steps": [{"id": "1", "title": "Migrate", "status": status}] if status else []})
+        done = lambda result: frame("BackgroundAgentCompleted", agent_id="g", status="completed", tools=[], result=result)
+        lines = [prompt("Which should I choose?"), step("Pending"), frame("ToolCallStarted", tool_call={"id": "a", "name": "Agent", "args_preview": '{"prompt": "Look at t"}', "prompt": "Look at the WHOLE TASK"}),
+                 frame("BackgroundAgentLaunched", agent_id="g", tool_call_id="a", description="Look around", prompt="", model=""), done("FIRST"), done("FOUND IT"), step("Done"),
+                 frame("ApprovalRequested", approval={"nonce": "m", "plan": plan, "tool_call": {}}), frame("ApprovalRequested", approval={"nonce": "o", "tool_call": {}}),
+                 frame("ElicitationRequested", elicitation=asked)]
+        text, saw = transcript.handoff(transcript.fold(lines), 100_000)
+        for part in ("[asks the user] Which one?\n- Postgres: the usual\n- SQLite", plan, "Background agent: Look around\nFOUND IT", "WHOLE TASK", "[plan] - [Done] Migrate"):
+            self.assertEqual(text.count(part), 1, part[-50:])
+        self.assertEqual((text.count("[plan]"), text.count("Background agent"), "FIRST" in text, saw), (1, 1, False, "the only turn"))
+        self.assertNotIn("[plan]", transcript.handoff(transcript.fold([*lines, step(None)]), 100_000)[0])
+        self.assertEqual(transcript.fold([step("Done")]).turns, [])
+
     def test_nothing_from_before_a_clear_is_sent(self):
         s = transcript.fold([prompt("secret"), json.dumps({"seq": 2, "event": "SessionCleared"}), prompt("new")])
         self.assertNotIn("secret", transcript.handoff(s, 100_000)[0])
@@ -354,6 +371,13 @@ class Asking(unittest.TestCase):
         s = transcript.fold([prompt("goal"), *tool("t", "grep: ~/secret/a.txt: SECRET")])
         with mock.patch("ask.keep_from_gemini", return_value=private), self.assertRaisesRegex(ask.AskError, "may have used"):
             ask.build(ask.Answerer("gemini", "g", "G"), s, self.row("/w/app"), "q?", [], self.SETTINGS)
+        with tempfile.TemporaryDirectory() as w:
+            Path(w, "real").mkdir()
+            os.symlink(f"{w}/real", f"{w}/nickname")
+            for name in ("real", "nickname"):  # the one listed is a link, and either name leads there
+                with self.assertRaisesRegex(ask.AskError, "may have used"):
+                    ask.build(ask.Answerer("gemini", "g", "G"), transcript.fold([prompt("goal"), *tool("t", f"{w}/{name}/a: SECRET")]), self.row("/usr"), "q?", [],
+                              {**self.SETTINGS, "gemini_blocked_folders": [f"{w}/nickname"]})
 
     def test_any_mention_of_a_private_folder_counts_unless_it_is_only_a_full_path_elsewhere(self):
         def ran(*commands):

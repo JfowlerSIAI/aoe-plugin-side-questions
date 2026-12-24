@@ -98,7 +98,8 @@ def custom_commands(lines):
     return commands
 
 
-def resolve(name, session_tool, session_model, settings, codex=codex_models, gemini=gemini_models):
+def resolve(name, session_tool, session_model, settings, codex=None, gemini=None):
+    codex, gemini = codex or codex_models, gemini or gemini_models
     custom = custom_commands(settings["custom"])
     if name in custom:  # first, so a name means the same thing when Codex or Gemini can't be listed
         return Answerer("custom", custom[name], name)
@@ -299,7 +300,9 @@ def build(answerer, session, row, question, earlier, settings):
     cwd = row["project_path"]
     if answerer.tool == "gemini":
         private = keep_from_gemini(row, settings["gemini_blocked_folders"])
-        if folder := touched(session, private):
+        # A listed folder can be a link, so look for the name the user gave it as well as its real one.
+        listed = [Path(folder.strip()).expanduser() for folder in settings["gemini_blocked_folders"] if folder.strip()]
+        if folder := touched(session, [*private, *listed]):
             raise AskError(f"Not sent: this session may have used `{folder}`, which your settings keep from Gemini, so its transcript could quote it.")
     resume = (answerer.tool == "claude" and (session.agent or row["tool"]) == "claude" and session.native_whole
               and native_saved(session.native_id))

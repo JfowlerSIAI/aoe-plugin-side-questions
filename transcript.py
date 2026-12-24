@@ -46,9 +46,17 @@ def user_text(body):
     return "\n".join([text, *(f"[attached, not shown here: {name}]" for name in files)]).strip()
 
 
+def question_text(asked):
+    lines = [asked.get("message"), asked.get("title"), asked.get("description"), asked.get("url")]
+    for question in asked.get("questions") or []:
+        lines += [question.get("title"), question.get("description")]
+        lines += [": ".join(filter(None, [f"- {option.get('label') or option.get('value')}", option.get("description")])) for option in question.get("options") or []]
+    return "[asks the user] " + "\n".join(dict.fromkeys(filter(None, lines)))
+
+
 def fold(lines):
     s = Session()
-    tools, streamed = {}, {}
+    tools, streamed, agents = {}, {}, {}
     for line in lines:
         if not line.strip():
             continue
@@ -57,7 +65,7 @@ def fold(lines):
         if event == "SessionCleared":
             # The agent no longer knows what came before, so neither should the answer.
             s = Session(model=s.model, agent=s.agent, clears=s.clears + 1)
-            tools, streamed = {}, {}
+            tools, streamed, agents = {}, {}, {}
             continue
         if event == "ConversationCompacted":
             s.compacted = True
@@ -105,7 +113,18 @@ def fold(lines):
             s.summaries[body.get("compaction_id")] = body.get("text")  # the same one can come again, corrected or emptied
             s.summary = next(filter(None, reversed(s.summaries.values())), "")
             continue
-        if kind not in ("PromptRuntimeError", "AgentStartupError", "PromptRejected", "AgentMessageChunk", "ElicitationResolved", "ToolCallStarted", "ToolCallUpdated", "ToolCallContent",
+        if kind in ("PlanUpdated", "TodoListUpdated", "PlanRemoved"):  # only the newest is worth keeping
+            steps = [f"- [{step['status']}] {step['title']}" for step in (body.get("plan") or {}).get("steps") or []]
+            steps += [f"- [{'Done' if todo.get('completed') else 'Pending'}] {todo['text']}" for todo in body.get("todos") or []]
+            for turn in s.turns:
+                turn.items = [item for item in turn.items if item[0] != "plan"]
+            if steps and s.turns:
+                s.turns[-1].items.append(["plan", "\n".join(steps), None])
+            continue
+        if kind == "BackgroundAgentLaunched":
+            agents[body.get("agent_id")] = {"title": f"Background agent: {body.get('description') or body.get('agent_id')}", "args": ""}
+            continue
+        if kind not in ("ElicitationRequested", "ApprovalRequested", "BackgroundAgentCompleted", "PromptRuntimeError", "AgentStartupError", "PromptRejected", "AgentMessageChunk", "ElicitationResolved", "ToolCallStarted", "ToolCallUpdated", "ToolCallContent",
                         "ToolCallCompleted"):
             continue
         if not s.turns:
@@ -119,13 +138,25 @@ def fold(lines):
                 items.append(["agent", body.get("text") or "", message])
         elif kind in ("PromptRuntimeError", "AgentStartupError", "PromptRejected"):
             items.append(["error", body.get("message") or body.get("reason") or "", None])
+        elif kind == "ElicitationRequested":
+            asked = body.get("elicitation") or {}
+            items.append(["agent", question_text(asked), asked.get("nonce")])
+        elif kind == "ApprovalRequested":
+            if plan := (body.get("approval") or {}).get("plan"):
+                items.append(["agent", f"[asks the user to approve this plan]\n{plan}", body["approval"].get("nonce")])
+        elif kind == "BackgroundAgentCompleted":
+            agent = agents.setdefault(body.get("agent_id"), {"title": "Background agent", "args": ""})
+            if "state" not in agent:  # it can be reported twice
+                items.append(["tool", agent])
+            agent.update(state={"completed": "done"}.get(body.get("status"), body.get("status") or "done"),
+                         output=body.get("result") or body.get("warning") or agent.get("output") or "")
         elif kind == "ElicitationResolved":
             if answers := body.get("answers"):
                 items.append(["user", "\n".join(f"{a['question']}: {a['answer']}" for a in answers), None])
         elif kind == "ToolCallStarted":
             call = body["tool_call"]
             tool = {"title": call.get("name") or "Tool", "args": call.get("args_preview") or "", "state": "running",
-                    "diffs": call.get("diffs")}
+                    "diffs": call.get("diffs"), "prompt": call.get("prompt")}
             again = tools.get(call["id"])
             if again and again["state"] == "running":  # AoE can announce a call a second time, after approval
                 again.update({k: v for k, v in tool.items() if v})
@@ -144,6 +175,7 @@ def fold(lines):
                 tool["title"] = body.get("title") or tool["title"]
                 tool["args"] = body.get("args_preview") or tool["args"]
                 tool["diffs"] = body.get("diffs") or tool.get("diffs")
+                tool["prompt"] = body.get("prompt") or tool.get("prompt")
             elif kind == "ToolCallContent":
                 streamed[id] = body.get("content") or ""
                 if tool["state"] == "running":
@@ -157,7 +189,7 @@ def fold(lines):
 
 def render_tool(tool, whole=False):
     cut = (lambda text, limit: text) if whole else clip
-    title, args = tool["title"], tool["args"]
+    title, args = tool["title"], tool.get("prompt") or tool["args"]  # AoE shortens the arguments but keeps a subagent's task whole
     out = f"[tool, {tool['state']}] {cut(title, ARGS_CHARS)}"
     try:
         repeated = list(json.loads(args).values()) == [title]
