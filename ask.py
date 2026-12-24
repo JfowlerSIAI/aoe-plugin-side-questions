@@ -200,12 +200,12 @@ def touched(session, private):
         for found in mention.finditer(text):
             if returned and "/" not in (text[found.start() - 1:found.start()], text[found.end():found.end() + 1]):
                 continue
-            start = next((a for a, b in words if a <= found.start() and found.end() <= b), found.start())
+            start, end = next(((a, b) for a, b in words if a <= found.start() and found.end() <= b), found.span())
             path = os.path.expanduser(text[start:found.end()])
-            real = os.path.realpath(path)
-            inside = next((folder for folder in private if path.startswith("/") and Path(real).is_relative_to(folder)), None)
-            # Not the rest of a path that began with a variable or another quoted part.
-            full = path.startswith("/") and re.search(r"(^|[\s=:;,|&<>(\[{])[\"'`]?$", text[max(start - 2, 0):start])
+            reached = [Path(os.path.realpath(p)) for p in (path, os.path.expanduser(text[start:end])) if p.startswith("/")]  # a link in the rest can lead back
+            inside = next((folder for folder in private if any(p.is_relative_to(folder) for p in reached)), None)
+            # Not the rest of a path that began with a variable or another quoted part, such as '/data' in root + '/data'.
+            full = path.startswith("/") and re.search(r"(^|[\s=:;,|&<>(\[{])" + ("$" if path.rfind("/") == 0 else "[\"'`]?$"), text[max(start - 2, 0):start])
             if inside or not (full and os.path.exists(path)):
                 return inside or next(folder for folder in private if folder.name == found[0])
     return None

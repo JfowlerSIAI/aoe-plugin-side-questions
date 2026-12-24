@@ -367,6 +367,8 @@ class Asking(unittest.TestCase):
                 folder.mkdir(parents=True)
                 (folder / "demo.json").write_text("{}")
             os.symlink(private[1], f"{w}/app/link")
+            os.symlink(private[3], f"{w}/app/docs/taxes/current")
+            private.append(Path(w, "app/usr"))
             for commands in (
                     ['cat "Client Data/notes.md"'], ["cat Client\\ Data/notes.md"], ['cd "Client Data" && ls'], ["cat 'Client Data'/a"],
                     ['cd "../Old Work/taxes" && cat notes'], ['rg total "../Old Work/taxes"'], ["cat ../Old\\ Work/taxes/a"], ['cat "../Old Work"/taxes/a'],
@@ -378,10 +380,10 @@ class Asking(unittest.TestCase):
                     ["git -C backend show HEAD:data/a"], ["cat backend/data/demo.json"], ["cat data/demo.json"], [f"sqlite3 sqlite:///{w}/app/backend/data/live.db"],
                     [f"python3 -c \"open(Path('{w}/app/backend') / 'data' / 'x')\""], [f"node -e \"read(path.join('{w}/app', 'backend/data/x'))\""], ["node -e \"read(root + '/data/x')\""],
                     [f"cat {w}/a*/backend/data/x"], [f"cat {w}/app/$PART/data/x"], [f"cat {w}/app/{{backend,docs}}/data/x"], [f"cat {w}/app/link/../../Old\\ Work/taxes/a"],
-                    ["gh pr view https://github.com/me/taxes/pull/1"]):
+                    ["gh pr view https://github.com/me/taxes/pull/1"], [f"cat {w}/app/docs/taxes/current/a.csv"], ["node -e \"read(root + '/usr/x')\""], ["cat \"$ROOT\"'/usr/x'"]):
                 self.assertTrue(ask.touched(ran(*commands), private), commands)
             for commands in (
-                    ['cat "Client Database/docs.md"'], ['cat "../Old Work/taxes-guide/a"'], ['cat "../Old Work/other/a"'], ["cat data.json; echo $data; x.data"],
+                    ["ls /usr/bin"], ['cat "Client Database/docs.md"'], ['cat "../Old Work/taxes-guide/a"'], ['cat "../Old Work/other/a"'], ["cat data.json; echo $data; x.data"],
                     [f"cat {w}/app/docs/taxes/demo.json"], [f"cat {w}/app/frontend/data/gone.json"], [f"python3 -c \"open('{w}/app/frontend/data/x')\""],
                     [f'{{"workdir": "{w}/app/frontend/data", "cmd": "cat demo.json"}}']):
                 self.assertFalse(ask.touched(ran(*commands), private), commands)
