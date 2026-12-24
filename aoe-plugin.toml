@@ -1,0 +1,58 @@
+id = "jfowlersiai.side-questions"
+name = "Side questions"
+version = "0.1.0"
+api_version = 32
+aoe_version = ">=1.30.0, <2.0.0"
+description = "Ask a side question about a structured session, and pick which model answers, without touching the session."
+capabilities = [
+  "runtime.worker",
+  "session.read",
+  "session.transcript.read",
+  "composer.read",
+  "composer.write",
+  "process.spawn",
+  "net",
+  "fs.read",
+]
+
+[runtime]
+kind = "command"
+command = ["bin/start"]
+
+[[ui]]
+slot = "composer-action"
+id = "ask"
+
+[[ui]]
+slot = "composer-status"
+id = "status"
+
+[[ui]]
+slot = "pane"
+id = "side"
+lazy = true
+
+[[settings]]
+key = "effort"
+label = "Codex reasoning effort"
+description = "Effort for side questions a Codex model answers. Lower is faster."
+type = "select"
+options = ["low", "medium", "high", "xhigh"]
+default = "medium"
+
+[[settings]]
+key = "context_chars"
+label = "Transcript size limit (characters)"
+description = "How much of the session's transcript goes to a model that cannot resume the session itself."
+type = "integer"
+default = 300000
+min = 20000
+max = 2000000
+
+[[settings]]
+key = "timeout_secs"
+label = "Answer timeout (seconds)"
+type = "integer"
+default = 600
+min = 30
+max = 3600

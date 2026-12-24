@@ -1,0 +1,165 @@
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+import ask
+import transcript
+
+
+def frame(kind, **body):
+    return json.dumps({"seq": 1, "event": {kind: body}})
+
+
+def prompt(text):
+    return frame("UserPromptSent", text=text)
+
+
+def tool(id, output):
+    return [frame("ToolCallStarted", tool_call={"id": id, "name": "Terminal", "args_preview": "{}"}),
+            frame("ToolCallUpdated", tool_call_id=id, title=f"run {id}", args_preview="{}"),
+            frame("ToolCallCompleted", tool_call_id=id, is_error=False, content=output)]
+
+
+class Transcript(unittest.TestCase):
+    def test_a_short_session_goes_over_whole_with_tool_results_and_the_turn_in_progress(self):
+        s = transcript.fold([prompt("goal"), frame("AgentMessageChunk", text="on ", message_id="a"),
+                             frame("AgentMessageChunk", text="it", message_id="a"), *tool("t1", "42 passed"),
+                             frame("ToolCallStarted", tool_call={"id": "t2", "name": "Edit", "args_preview": "{}"})])
+        text, saw = transcript.handoff(s, 100_000)
+        for part in ("goal", "[agent] on it", "42 passed", "[tool, running] Edit"):
+            self.assertIn(part, text)
+        self.assertIn("the only turn", saw)
+
+    def test_a_trimmed_session_keeps_the_first_prompt_the_summary_and_the_end_of_a_long_turn(self):
+        long_turn = [line for i in range(100) for line in tool(f"step{i}", "x" * 500)]
+        s = transcript.fold([prompt("THE GOAL"), prompt("middle"), *long_turn, prompt("/compact"),
+                             frame("ConversationCompactionSummary", text="THE SUMMARY")])
+        text, saw = transcript.handoff(s, 20_000)
+        self.assertLessEqual(len(text), 20_500)
+        self.assertGreater(len(text), 15_000)
+        for part in ("THE GOAL", "THE SUMMARY", "step99", "/compact"):
+            self.assertIn(part, text)
+        self.assertNotIn("run step0\n", text)
+        self.assertEqual(saw, "first prompt + compaction summary + last 1 of 3 turns + the end of turn 2, long tool output shortened")
+
+    def test_nothing_from_before_a_clear_is_sent(self):
+        s = transcript.fold([prompt("secret"), json.dumps({"seq": 2, "event": "SessionCleared"}), prompt("new")])
+        self.assertNotIn("secret", transcript.handoff(s, 100_000)[0])
+
+
+class Asking(unittest.TestCase):
+    MODELS = staticmethod(lambda: ["gpt-6.3-astra", "gpt-6.2-astra", "gpt-6.2-sol"])
+
+    def test_who_is_asked(self):
+        self.assertEqual(ask.parse("/btw @Astra does this\nmake sense?"), ("astra", "does this\nmake sense?"))
+        self.assertEqual(ask.parse("why @astra here?"), ("", "why @astra here?"))
+        self.assertEqual(ask.parse("@src/app.py what is this?"), ("", "@src/app.py what is this?"))
+        cases = [("astra", "claude", "fable", "codex", "gpt-6.3-astra"), ("opus", "codex", "gpt-6.2-sol", "claude", "opus"),
+                 ("", "claude", "fable", "claude", "fable"), ("", "claude", "default", "claude", ""),
+                 ("", "codex", "gpt-6.2-sol", "codex", "gpt-6.2-sol")]
+        for name, session_tool, session_model, tool_name, model in cases:
+            got = ask.resolve(name, session_tool, session_model, self.MODELS)
+            self.assertEqual((got.tool, got.model), (tool_name, model), name)
+        with self.assertRaisesRegex(ask.AskError, "@astra"):
+            ask.resolve("nobody", "claude", "fable", self.MODELS)
+
+    def test_every_answerer_is_read_only_and_only_claude_resumes_a_claude_session(self):
+        s = transcript.fold([frame("AcpSessionAssigned", acp_session_id="native"), prompt("goal")])
+        settings = {"context_chars": 50_000, "effort": "medium"}
+        build = lambda who, session_tool: ask.build(who, s, session_tool, "q?", [], "/w", settings, "/o")
+        argv, text, saw = build(ask.Answerer("codex", "gpt-6.3-astra", "Astra"), "claude")
+        self.assertEqual(argv[argv.index("--sandbox") + 1], "read-only")
+        self.assertIn("--ignore-user-config", argv)
+        self.assertIn("goal", text)
+        argv, text, saw = build(ask.Answerer("claude", "opus", "Opus"), "claude")
+        self.assertEqual(argv[argv.index("--tools") + 1], "Read,Grep,Glob")
+        self.assertIn("--strict-mcp-config", argv)
+        self.assertIn("--fork-session", argv)
+        self.assertEqual((saw, "goal" in text), ("the full session", False))
+        argv, text, _ = build(ask.Answerer("claude", "opus", "Opus"), "codex")
+        self.assertNotIn("--resume", argv)
+        self.assertIn("goal", text)
+
+
+class Worker(unittest.TestCase):
+    """The real worker process against a stand-in AoE, with fake `aoe`, `codex` and `claude` on PATH."""
+
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.dir.cleanup)
+        fakes = {
+            "aoe": f"cat <<'X'\n{prompt('goal')}\nX",
+            "codex": 'if [ "$1" = debug ]; then echo \'{"models":[{"slug":"gpt-6.3-astra"}]}\'; exit; fi\n'
+                     'while [ "$1" != -o ]; do shift; done\nif grep -q SLOW; then sleep 60; fi\necho "Looks right" > "$2"',
+        }
+        for name, body in fakes.items():
+            path = Path(self.dir.name, name)
+            path.write_text(f"#!/bin/sh\n{body}\n")
+            path.chmod(0o755)
+        self.worker = subprocess.Popen([ROOT / "bin/start"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+                                       env={**os.environ, "PATH": f"{self.dir.name}:{os.environ['PATH']}"})
+        self.addCleanup(self.worker.stdout.close)
+        self.addCleanup(self.worker.wait, 10)
+        self.addCleanup(self.worker.stdin.close)
+        self.ui, self.calls = {}, []
+
+    def send(self, message):
+        self.worker.stdin.write(json.dumps({"jsonrpc": "2.0", **message}) + "\n")
+        self.worker.stdin.flush()
+
+    def until(self, done):
+        """Play the host until `done` accepts a message from the worker."""
+        for line in self.worker.stdout:
+            message = json.loads(line)
+            if method := message.get("method"):
+                params = message["params"]
+                self.calls.append((method, params))
+                if method == "ui.state.set":
+                    self.ui[params["slot"]] = params["payload"]
+                rows = [{"id": "s1", "tool": "claude", "project_path": self.dir.name}]
+                self.send({"id": message["id"], "result": {"sessions": rows} if method == "sessions.list" else {}})
+            if done(message):
+                return message
+        self.fail("the worker exited")
+
+    def pane(self):
+        self.send({"id": "h-1", "method": "ui.pane.render", "params": {"id": "side", "session_id": "s1"}})
+        return self.until(lambda m: m.get("id") == "h-1")["result"]["blocks"]
+
+    def ask(self, text):
+        self.until(lambda m: m.get("method") == "ui.state.set" and m["params"]["slot"] == "pane")
+        self.send({"method": "side.ask", "params": {"session_id": "s1", "composer": {"text": text}}})
+
+    def test_a_question_is_answered_in_the_pane_and_leaves_the_message_box(self):
+        self.ask("@astra does this make sense?")
+        self.until(lambda m: m.get("method") == "plugin.storage.set" and m["params"]["key"] == "s:s1")
+        drafts = [p["payload"]["draft_operation"] for m, p in self.calls if m == "ui.state.set" and "draft_operation" in p["payload"]]
+        self.assertEqual([(d["kind"], d["text"]) for d in drafts], [("set-text", "")])
+        section = self.pane()[0]
+        self.assertEqual(section["title"], "gpt-6.3-astra")
+        text = json.dumps(section)
+        for part in ("does this make sense?", "Looks right", "Saw the only turn"):
+            self.assertIn(part, text)
+        self.assertFalse({m for m, _ in self.calls} & {"sessions.message.send", "sessions.turn.send"})
+
+    def test_a_running_question_can_be_stopped(self):
+        self.ask("@astra SLOW question")
+        self.until(lambda m: m.get("method") == "ui.state.set" and m["params"]["slot"] == "pane"
+                   and time.sleep(1) is None)
+        stop = next(b for b in self.pane()[0]["children"] if b.get("method") == "side.stop")
+        began = time.monotonic()
+        self.send({"method": "side.stop", "params": {"session_id": "s1", **stop["params"]}})
+        self.until(lambda m: m.get("method") == "plugin.storage.set" and m["params"]["key"] == "s:s1")
+        self.assertLess(time.monotonic() - began, 10)
+        self.assertIn("Stopped.", json.dumps(self.pane()))
+
+
+if __name__ == "__main__":
+    unittest.main()
