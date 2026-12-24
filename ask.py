@@ -163,9 +163,10 @@ def build(answerer, session, session_tool, question, earlier, cwd, settings, out
             if answerer.tool != "gemini" or size <= GEMINI_PROMPT_BYTES:
                 break
             room = GEMINI_PROMPT_BYTES - (size - text_size)
-            if room < 20_000:
-                raise AskError("The question and earlier answers are too long for Gemini. Clear the pane and ask again.")
-            limit = len(text) * room // text_size - 1_000
+            smaller = len(text) * room // max(text_size, 1) - 1_000
+            if room < 20_000 or smaller >= limit:  # the first prompt and the summary are always kept
+                raise AskError("The question and earlier answers are too long for Gemini. Shorten it, or clear the pane first.")
+            limit = smaller
     if answerer.tool == "claude":
         argv = ["claude", "-p", "--no-session-persistence", "--tools", CLAUDE_TOOLS, "--strict-mcp-config",
                 "--settings", '{"disableAllHooks":true}']

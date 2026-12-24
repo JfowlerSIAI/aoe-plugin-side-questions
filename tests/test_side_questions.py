@@ -105,6 +105,9 @@ class Asking(unittest.TestCase):
         self.assertEqual((argv[0], argv[argv.index("agy") + 1]), ("bwrap", "--no-server"))
         self.assertIn("write_file(*)", argv[argv.index("--settings") + 1])
         self.assertNotIn("--bind", argv)
+        s.summary = "é" * 30_000  # the part of a transcript that never shrinks
+        with self.assertRaisesRegex(ask.AskError, "too long for Gemini"):
+            ask.build(ask.Answerer("gemini", "g", "G"), s, "codex", "?" * 140_000, [], "/w", self.SETTINGS, "/o")
         with self.assertRaisesRegex(ask.AskError, "/private"):
             build("/private/project")
 
