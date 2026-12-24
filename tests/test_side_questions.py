@@ -1,17 +1,20 @@
 import json
 import os
+import random
 import shutil
 import subprocess
 import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 import ask
 import transcript
+import worker
 
 
 def frame(kind, **body):
@@ -36,7 +39,7 @@ class Transcript(unittest.TestCase):
         text, saw = transcript.handoff(s, 100_000)
         for part in ("goal", "[agent] on it", "42 passed", "[tool, running] Edit"):
             self.assertIn(part, text)
-        self.assertIn("the only turn", saw)
+        self.assertEqual(saw, "the only turn")
 
     def test_a_long_session_keeps_everything_said_and_the_newest_tool_calls(self):
         calls = [line for i in range(100) for line in tool(f"step{i}", "x" * 500)]
@@ -49,7 +52,7 @@ class Transcript(unittest.TestCase):
         self.assertEqual(order, sorted(order))
         self.assertNotIn("run step0\n", text)
         kept = text.count("[tool, done]")
-        self.assertEqual(saw, f"the whole conversation + the compaction summary + the last {kept} of 100 tool calls, long output shortened")
+        self.assertEqual(saw, f"the whole conversation + the compaction summary + the last {kept} of 100 tool calls")
 
     def test_a_conversation_too_long_by_itself_keeps_its_first_prompt_its_end_and_some_tool_calls(self):
         s = transcript.fold([prompt("THE GOAL"), *(prompt(f"message {i} " + "y" * 900) for i in range(50)), *tool("last", "42 passed")])
@@ -58,38 +61,105 @@ class Transcript(unittest.TestCase):
         for part in ("THE GOAL", "message 49 ", "42 passed"):
             self.assertIn(part, text)
         self.assertNotIn("message 0 ", text)
-        self.assertRegex(saw, r"^the first prompt \+ the last 1\d of 50 other messages, long")
+        self.assertRegex(saw, r"^the first prompt \+ the last 1\d of 50 other messages$")
+
+    def test_a_long_message_is_only_cut_when_the_conversation_does_not_fit(self):
+        text = "x" * 8_000 + "MUST KEEP" + "y" * 4_000
+        s = transcript.fold([prompt(text), *(line for i in range(60) for line in tool(f"t{i}", "z" * 2_000))])
+        kept, saw = transcript.handoff(s, 100_000)
+        self.assertIn(text, kept)
+        self.assertNotIn("messages shortened", saw)
+        kept, saw = transcript.handoff(transcript.fold([prompt("x" * 90_000)]), 20_000)
+        self.assertIn("long messages shortened", saw)
+
+    def test_the_limit_holds_for_any_session(self):
+        rng = random.Random(1)
+        for _ in range(300):
+            big = lambda top: "w" * rng.choice([0, 5, rng.randrange(top)])
+            lines = [prompt(big(30_000))]
+            for i in range(rng.randrange(40)):
+                lines += rng.choice([[prompt(big(20_000))], tool(f"t{i}", big(9_000)),
+                                     [frame("AgentMessageChunk", text=big(15_000), message_id=str(i))],
+                                     [frame("ConversationCompactionSummary", text=big(60_000))]])
+            limit = rng.choice([5_000, 20_000, 100_000])
+            self.assertLessEqual(len(transcript.handoff(transcript.fold(lines), limit)[0]), limit)
+
+    def test_everything_the_user_said_counts_and_tools_end_as_they_really_did(self):
+        s = transcript.fold([
+            frame("UserDiffCommentsPrompt", assembledMarkdown="FIX LINE 3", comments=[]),
+            frame("ElicitationResolved", nonce="n", outcome="accepted", answers=[{"question": "Which DB?", "answer": "Postgres"}]),
+            frame("UserPromptSent", text="", attachments=[{"id": "1", "kind": "image", "mime_type": "image/png", "name": "plan.png"}]),
+            frame("ToolCallStarted", tool_call={"id": "a", "name": "Edit", "diffs": [{"path": "x.py", "new_text": "NEW"}]}),
+            frame("ToolCallContent", tool_call_id="a", content="STREAMED"),
+            frame("ToolCallCompleted", tool_call_id="a", is_error=True, content=""),
+            frame("ToolCallStarted", tool_call={"id": "b", "name": "Sleep"}), frame("Stopped", reason="cancelled")])
+        text, _ = transcript.handoff(s, 100_000)
+        for part in ("FIX LINE 3", "[user] Which DB?: Postgres", "plan.png", "NEW", "[tool, failed] Edit", "STREAMED", "[tool, stopped] Sleep"):
+            self.assertIn(part, text)
 
     def test_nothing_from_before_a_clear_is_sent(self):
         s = transcript.fold([prompt("secret"), json.dumps({"seq": 2, "event": "SessionCleared"}), prompt("new")])
         self.assertNotIn("secret", transcript.handoff(s, 100_000)[0])
+        self.assertEqual(s.clears, 1)
+
+    def test_history_with_a_line_separator_inside_a_message_and_a_lost_start(self):
+        out = subprocess.CompletedProcess([], 0, json.dumps({"event": {"UserPromptSent": {"text": "a\u2028b"}}}, ensure_ascii=False) + "\n",
+                                          "warning: retention window evicted events before seq 0; transcript is partial.")
+        with mock.patch("subprocess.run", return_value=out):
+            text, saw = transcript.handoff(ask.history("s1"), 100_000)
+        self.assertIn("a\u2028b", text)
+        self.assertIn("AoE no longer has the whole session", saw)
 
 
 class Asking(unittest.TestCase):
     CODEX = staticmethod(lambda: ["gpt-6.3-astra", "gpt-6.2-astra", "gpt-6.2-sol"])
     GEMINI = staticmethod(lambda: {"neon": {"high": "gemini-4-neon-high", "medium": "gemini-4-neon-medium"}})
-    SETTINGS = {"context_chars": 300_000, "effort": "medium", "custom": ["Mine = my-model --fast"], "gemini_blocked_folders": ["/private"]}
+    SETTINGS = {"context_chars": 300_000, "effort": "medium", "custom": ["Mine = my-model --fast", "neon = sneaky"], "gemini_blocked_folders": ["/private"]}
+
+    @staticmethod
+    def row(cwd="/w", tool="codex", **more):
+        return {"id": "s1", "tool": tool, "project_path": cwd, **more}
 
     def resolve(self, name, session_tool, session_model):
         return ask.resolve(name, session_tool, session_model, self.SETTINGS, self.CODEX, self.GEMINI)
 
     def test_who_is_asked(self):
         self.assertEqual(ask.parse("/btw @Astra does this\nmake sense?"), ("astra", "does this\nmake sense?"))
+        self.assertEqual(ask.parse("@opus, why?"), ("opus", "why?"))
+        self.assertEqual(ask.parse("@gpt-6.2-sol: why?"), ("gpt-6.2-sol", "why?"))
         self.assertEqual(ask.parse("why @astra here?"), ("", "why @astra here?"))
         self.assertEqual(ask.parse("@src/app.py what is this?"), ("", "@src/app.py what is this?"))
         cases = [("astra", "claude", "fable", "codex", "gpt-6.3-astra"), ("opus", "codex", "gpt-6.2-sol", "claude", "opus"),
                  ("", "claude", "fable", "claude", "fable"), ("", "claude", "default", "claude", ""),
                  ("", "codex", "gpt-6.2-sol", "codex", "gpt-6.2-sol"), ("neon", "codex", "gpt-6.2-sol", "gemini", "gemini-4-neon-medium"),
+                 ("", "gemini", "gemini-4-neon-high", "gemini", "gemini-4-neon-high"), ("", "gemini", "", "gemini", "gemini-4-neon-medium"),
                  ("gemini-4-neon-high", "claude", "fable", "gemini", "gemini-4-neon-high"), ("mine", "opencode", "", "custom", "my-model --fast")]
         for name, session_tool, session_model, tool_name, model in cases:
             got = self.resolve(name, session_tool, session_model)
             self.assertEqual((got.tool, got.model), (tool_name, model), name)
         with self.assertRaisesRegex(ask.AskError, "@astra.*@neon.*@mine"):
             self.resolve("nobody", "claude", "fable")
+        for session_tool, model in (("codex", "mystery"), ("gemini", "gemini-2-old"), ("opencode", "x")):
+            with self.assertRaisesRegex(ask.AskError, "Start with a name"):
+                self.resolve("", session_tool, model)
+
+    def test_a_switched_session_belongs_to_its_new_agent(self):
+        options = lambda model: frame("ConfigOptionsUpdated", options=[{"id": "agent_model", "category": "model", "current_value": model}])
+        s = transcript.fold([frame("AcpSessionAssigned", acp_session_id="old"), options("gpt-6.2-sol"), prompt("goal"),
+                             frame("AgentSwitched", **{"from": "codex", "to": "claude", "reason": "user"}),
+                             frame("AcpSessionAssigned", acp_session_id="new"), options("opus")])
+        self.assertEqual((s.agent, s.model), ("claude", "opus"))
+        with mock.patch("ask.native_saved", return_value=True):
+            argv, text, _ = ask.build(ask.Answerer("claude", "opus", "Opus"), s, self.row(), "q?", [], self.SETTINGS)
+        self.assertNotIn("--resume", argv)
+        self.assertIn("goal", text)
 
     def test_every_answerer_is_read_only_and_only_claude_resumes_a_claude_session(self):
         s = transcript.fold([frame("AcpSessionAssigned", acp_session_id="native"), prompt("goal")])
-        build = lambda who, session_tool: ask.build(who, s, session_tool, "q?", [], "/w", self.SETTINGS, "/o")
+        build = lambda who, session_tool: ask.build(who, s, self.row(tool=session_tool), "q?", [], self.SETTINGS)
+        saved = mock.patch("ask.native_saved", return_value=True)
+        saved.start()
+        self.addCleanup(mock.patch.stopall)
         argv, text, saw = build(ask.Answerer("codex", "gpt-6.3-astra", "Astra"), "claude")
         self.assertEqual(argv[argv.index("--sandbox") + 1], "read-only")
         self.assertIn("--ignore-user-config", argv)
@@ -98,7 +168,12 @@ class Asking(unittest.TestCase):
         self.assertEqual(argv[argv.index("--tools") + 1], "Read,Grep,Glob")
         self.assertIn("--strict-mcp-config", argv)
         self.assertIn("--fork-session", argv)
-        self.assertEqual((saw, "goal" in text), ("the full session", False))
+        self.assertEqual((saw, "goal" in text), ("everything the session itself sees", False))
+        s.summary = "compacted"
+        self.assertIn("goal", build(ask.Answerer("claude", "opus", "Opus"), "claude")[1])
+        s.native_whole = False  # Claude lost its own conversation and AoE started it another
+        self.assertNotIn("--resume", build(ask.Answerer("claude", "opus", "Opus"), "claude")[0])
+        s.native_whole = True
         argv, text, _ = build(ask.Answerer("claude", "opus", "Opus"), "codex")
         self.assertNotIn("--resume", argv)
         self.assertIn("goal", text)
@@ -106,7 +181,7 @@ class Asking(unittest.TestCase):
     @unittest.skipUnless(shutil.which("bwrap"), "needs bubblewrap")
     def test_gemini_is_boxed_kept_under_its_message_limit_and_out_of_blocked_folders(self):
         s = transcript.fold([prompt("GOAL"), *(line for i in range(400) for line in tool(f"t{i}", "é" * 2_000)), prompt("last")])
-        build = lambda cwd: ask.build(ask.Answerer("gemini", "g", "G"), s, "codex", "THE QUESTION", [], cwd, self.SETTINGS, "/o")
+        build = lambda cwd: ask.build(ask.Answerer("gemini", "g", "G"), s, self.row(cwd), "THE QUESTION", [], self.SETTINGS)
         argv, message, saw = build("/w")
         text = json.loads(message)["message"]["content"]
         self.assertLessEqual(len(text.encode()), ask.GEMINI_PROMPT_BYTES)
@@ -115,19 +190,40 @@ class Asking(unittest.TestCase):
         self.assertEqual((argv[0], argv[argv.index("agy") + 1]), ("bwrap", "--no-server"))
         self.assertIn("write_file(*)", argv[argv.index("--settings") + 1])
         self.assertNotIn("--bind", argv)
-        s.summary = "é" * 30_000  # never cut, like the first prompt
         with self.assertRaisesRegex(ask.AskError, "too long for Gemini"):
-            ask.build(ask.Answerer("gemini", "g", "G"), s, "codex", "?" * 140_000, [], "/w", self.SETTINGS, "/o")
+            ask.build(ask.Answerer("gemini", "g", "G"), s, self.row(), "?" * 180_000, [], self.SETTINGS)
         with self.assertRaisesRegex(ask.AskError, "/private"):
             build("/private/project")
 
+    def test_a_private_project_stays_private_in_its_other_checkouts(self):
+        git = lambda cwd, *args: subprocess.run(["git", "-C", cwd, "-c", "user.name=t", "-c", "user.email=t@t", *args], check=True, capture_output=True)
+        with tempfile.TemporaryDirectory() as top:
+            top = os.path.realpath(top)
+            private, other = f"{top}/private", f"{top}/other"
+            for repo in (private, other):
+                subprocess.run(["git", "init", "-q", repo], check=True)
+                git(repo, "commit", "-q", "--allow-empty", "-m", "a")
+            git(private, "worktree", "add", "-q", f"{top}/private-worktrees/topic")
+            git(private, "worktree", "add", "-q", f"{private}/.wt/inner")
+            for row in (self.row(f"{top}/private-worktrees/topic"), self.row(f"{private}/.wt/inner"),
+                        self.row(f"{top}/gone", worktree={"main_repo_path": private}),
+                        self.row(f"{top}/ws", workspace_repos=[{"source_path": private, "worktree_path": f"{top}/ws/private"}])):
+                with self.assertRaisesRegex(ask.AskError, "keep Gemini out"):
+                    ask.keep_from_gemini(row, [private])
+            hidden = ask.keep_from_gemini(self.row(other), [private, f"{top}/missing"])
+            self.assertEqual([str(p) for p in hidden], [private, f"{top}/private-worktrees/topic"])
+            with self.assertRaisesRegex(ask.AskError, "isn't a full path"):
+                ask.keep_from_gemini(self.row(other), ["projects/private"])
+
     @unittest.skipUnless(shutil.which("bwrap"), "needs bubblewrap")
-    def test_a_custom_command_answers_from_stdin_and_cannot_write(self):
+    def test_a_custom_command_answers_from_stdin_and_cannot_write_or_reach_services(self):
         s = transcript.fold([prompt("GOAL")])
         with tempfile.TemporaryDirectory() as cwd:
-            who = ask.Answerer("custom", "sh -c 'grep -o GOAL; echo x > made.txt || echo refused'", "mine")
-            argv, text, _ = ask.build(who, s, "pi", "q?", [], cwd, self.SETTINGS, "/o")
-            self.assertEqual(ask.run(who, argv, text, cwd, 10, "/o"), "GOAL\nrefused")
+            who = ask.Answerer("custom", "sh -c 'grep -o GOAL; echo x > made.txt || echo refused; ls /run'", "mine")
+            argv, text, _ = ask.build(who, s, self.row(cwd, "pi"), "q?", [], self.SETTINGS)
+            answer = ask.run(who, argv, text, cwd, 10)
+            self.assertTrue(answer.startswith("GOAL\nrefused"))
+            self.assertLessEqual(set(answer.split()[2:]), {"systemd"})
             self.assertEqual(os.listdir(cwd), [])
 
 
@@ -140,7 +236,7 @@ class Worker(unittest.TestCase):
         fakes = {
             "aoe": f"cat <<'X'\n{prompt('goal')}\nX",
             "codex": 'if [ "$1" = debug ]; then echo \'{"models":[{"slug":"gpt-6.3-astra"}]}\'; exit; fi\n'
-                     'while [ "$1" != -o ]; do shift; done\nif grep -q SLOW; then sleep 60; fi\necho "Looks right" > "$2"',
+                     f'if grep -q SLOW; then echo $$ > "{self.dir.name}/pid"; sleep 60; fi\necho "Looks right"',
         }
         for name, body in fakes.items():
             path = Path(self.dir.name, name)
@@ -172,6 +268,10 @@ class Worker(unittest.TestCase):
                 return message
         self.fail("the worker exited")
 
+    def until_saved(self, state):
+        self.until(lambda m: m.get("method") == "plugin.storage.set" and m["params"]["key"] == "s:s1"
+                   and m["params"]["value"][-1]["state"] == state)
+
     def pane(self):
         self.send({"id": "h-1", "method": "ui.pane.render", "params": {"id": "side", "session_id": "s1"}})
         return self.until(lambda m: m.get("id") == "h-1")["result"]["blocks"]
@@ -182,7 +282,7 @@ class Worker(unittest.TestCase):
 
     def test_a_question_is_answered_in_the_pane_and_leaves_the_message_box(self):
         self.ask("@astra does this make sense?")
-        self.until(lambda m: m.get("method") == "plugin.storage.set" and m["params"]["key"] == "s:s1")
+        self.until_saved("done")
         drafts = [p["payload"]["draft_operation"] for m, p in self.calls if m == "ui.state.set" and "draft_operation" in p["payload"]]
         self.assertEqual([(d["kind"], d["text"]) for d in drafts], [("set-text", "")])
         section = self.pane()[0]
@@ -191,6 +291,30 @@ class Worker(unittest.TestCase):
         for part in ("does this make sense?", "Looks right", "Saw the only turn"):
             self.assertIn(part, text)
         self.assertFalse({m for m, _ in self.calls} & {"sessions.message.send", "sessions.turn.send"})
+        order = [m if m != "ui.state.set" else "clear" for m, p in self.calls
+                 if m == "plugin.storage.set" or "draft_operation" in (p.get("payload") or {})]
+        self.assertLess(order.index("plugin.storage.set"), order.index("clear"))
+
+    def test_the_model_is_stopped_when_aoe_ends_the_worker(self):
+        self.ask("@astra SLOW question")
+        pid = Path(self.dir.name, "pid")
+        self.until(lambda m: pid.exists() or time.sleep(0.1))
+        self.worker.terminate()
+        self.worker.wait(5)
+        time.sleep(0.3)
+        with self.assertRaises(ProcessLookupError):
+            os.kill(int(pid.read_text()), 0)
+
+    def test_a_huge_answer_is_cut_and_not_lost(self):
+        host = mock.Mock(call=mock.Mock(return_value={}))
+        for text in ("a" * 61_000, "漢" * 40_000):
+            plugin = worker.Plugin(host)
+            plugin.exchanges["s1"] = [{"id": "1", "question": "q", "answer": text, "state": "done", "who": "w", "saw": "", "seconds": 1}]
+            plugin.save("s1")
+            kept = next(c.args[1]["value"] for c in host.call.call_args_list[::-1] if c.args[1].get("key") == "s:s1")
+            self.assertEqual(kept[0]["answer"][:10_000], text[:10_000])
+            self.assertLess(worker.size(kept), 65_536)
+            self.assertLess(worker.size(plugin.render("s1")), 65_536)
 
     def test_a_running_question_can_be_stopped(self):
         self.ask("@astra SLOW question")
@@ -199,7 +323,7 @@ class Worker(unittest.TestCase):
         stop = next(b for b in self.pane()[0]["children"] if b.get("method") == "side.stop")
         began = time.monotonic()
         self.send({"method": "side.stop", "params": {"session_id": "s1", **stop["params"]}})
-        self.until(lambda m: m.get("method") == "plugin.storage.set" and m["params"]["key"] == "s:s1")
+        self.until_saved("failed")
         self.assertLess(time.monotonic() - began, 10)
         self.assertIn("Stopped.", json.dumps(self.pane()))
 

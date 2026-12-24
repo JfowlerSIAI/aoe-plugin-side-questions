@@ -3,6 +3,7 @@
 import json
 import os
 import queue
+import signal
 import sys
 import threading
 import time
@@ -11,7 +12,7 @@ import uuid
 import ask
 
 DEFAULTS = {"effort": "medium", "context_chars": 100_000, "timeout_secs": 600, "custom": [], "gemini_blocked_folders": []}
-SKIP = ["archived", "snoozed", "trashed"]
+SKIP = ["archived", "trashed"]  # AoE says when these come back, but not when a snoozed session wakes
 KEEP = 20  # exchanges per session
 FOLLOW_UPS = 5  # earlier exchanges a new question sees
 PANE_BYTES = 60_000  # the host's cap is 64 KiB
@@ -23,6 +24,17 @@ HELP = (
     "Claude, Codex and Gemini models work in any session: `@opus`, `@astra`, `@neon` and so on. "
     "Without one, the session's own model answers."
 )
+
+
+def size(value):
+    """Bytes as AoE counts them."""
+    return len(json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode())
+
+
+def shortened(e):
+    """An exchange cut to fit the host's limits by itself."""
+    cut = lambda text, limit: text if len(text) <= limit else text[:limit] + "\n\n[Too long to keep in full.]"
+    return {**e, "question": cut(e["question"], 3_000), "answer": cut(e["answer"], 10_000)}
 
 
 class Host:
@@ -54,7 +66,7 @@ class Host:
 
 class Plugin:
     def __init__(self, host):
-        self.host, self.lock = host, threading.RLock()
+        self.host, self.lock, self.saving = host, threading.RLock(), threading.Lock()
         self.rows, self.exchanges, self.running = {}, {}, {}
         self.recent = []
 
@@ -80,13 +92,17 @@ class Plugin:
             self.push_pane(sid)
 
     def save(self, sid):
+        with self.saving:
+            self.save_now(sid)
+
+    def save_now(self, sid):
         with self.lock:
             value = [dict(e) for e in self.exchanges.get(sid, [])]
             self.recent = [sid, *(s for s in self.recent if s != sid)]
             dropped, self.recent = self.recent[STORED_SESSIONS:], self.recent[:STORED_SESSIONS]
             recent = list(self.recent)
-        while len(json.dumps(value).encode()) > PANE_BYTES:
-            value.pop(0)
+        while size(value) > PANE_BYTES:
+            value = value[1:] if len(value) > 1 else [shortened(value[0])]
         for old in dropped:
             self.host.call("plugin.storage.remove", {"key": f"s:{old}"})
         self.host.call("plugin.storage.set", {"key": f"s:{sid}", "value": value})
@@ -122,15 +138,16 @@ class Plugin:
             exchanges = [dict(e) for e in reversed(self.exchanges.get(sid, []))]
         if not exchanges:
             return {"title": "Side questions", "default_location": "right", "blocks": [{"kind": "markdown", "text": HELP}]}
-        blocks, size = [], 0
+        blocks, used = [], 0
         for e in exchanges:
             block = self.block(e)
-            size += len(json.dumps(block).encode())
-            if size > PANE_BYTES:
+            used += size(block)
+            if used > PANE_BYTES:
                 if blocks:
                     blocks.append({"kind": "note", "text": "Older side questions don't fit here."})
                     break
-                block = self.block({**e, "answer": e["answer"][:10_000] + "\n\n[Too long to show in full.]"})
+                block = self.block(shortened(e))
+                used = size(block)
             blocks.append(block)
         blocks.append({"kind": "action", "label": "Clear answered questions", "method": "side.clear", "icon": "trash-2"})
         return {"title": "Side questions", "default_location": "right", "blocks": blocks}
@@ -166,22 +183,22 @@ class Plugin:
             self.exchanges[sid] = [*self.exchanges.get(sid, []), e][-KEEP:]
         self.push_pane(sid)
         self.push_status(sid, "Answering aside...")
+        self.guard(self.save, sid)  # before the message box is cleared, so a restart can't lose the question
         threading.Thread(target=self.edit_draft, args=(sid, "set-text", ""), daemon=True).start()
         self.answer(sid, name, e, earlier)
 
     def answer(self, sid, name, e, earlier):
-        began, out_file = time.monotonic(), ask.temp_file()
+        began = time.monotonic()
         try:
-            if sid not in self.rows:
-                self.refresh_sessions()
+            self.refresh_sessions()  # its folders may have changed since
             row = self.rows[sid]
             settings = self.settings()
             session = ask.history(sid)
-            answerer = ask.resolve(name, row["tool"], session.model, settings)
-            argv, prompt, saw = ask.build(answerer, session, row["tool"], e["question"], earlier,
-                                          row["project_path"], settings, out_file)
+            earlier = [x for x in earlier if x.get("clears", 0) == session.clears]  # none from before a /clear
+            answerer = ask.resolve(name, session.agent or row["tool"], session.model, settings)
+            argv, prompt, saw = ask.build(answerer, session, row, e["question"], earlier, settings)
             with self.lock:
-                e.update(who=answerer.label, saw=saw)
+                e.update(who=answerer.label, saw=saw, clears=session.clears)
             self.push_pane(sid)
 
             def started(process):
@@ -189,7 +206,7 @@ class Plugin:
                 if e["state"] != "running":  # "Stop" was pressed before there was a process to end
                     ask.stop(process)
 
-            answer, state = ask.run(answerer, argv, prompt, row["project_path"], settings["timeout_secs"], out_file, started), "done"
+            answer, state = ask.run(answerer, argv, prompt, row["project_path"], settings["timeout_secs"], started), "done"
         except ask.AskError as error:
             answer, state = str(error), "failed"
         except Exception as error:  # The pane must never be left saying "Answering".
@@ -197,7 +214,6 @@ class Plugin:
             answer, state = f"Something went wrong: {error}", "failed"
         finally:
             self.running.pop(e["id"], None)
-            os.unlink(out_file)
         with self.lock:
             if e["state"] == "running":  # "Stop" already settled it otherwise
                 e.update(answer=answer, state=state, seconds=round(time.monotonic() - began))
@@ -277,6 +293,18 @@ def main():
     host = Host(sys.stdout)
     plugin = Plugin(host)
     threading.Thread(target=plugin.guard, args=(plugin.start,), daemon=True).start()
+    def end(*_):
+        for process in list(plugin.running.values()):
+            ask.stop(process)
+        os._exit(0)  # a normal exit can crash on the threads still running
+
+    # AoE ends a worker with SIGTERM, which doesn't reach the models: each runs in a group of its own.
+    # A plain handler could wait for the next line of input to run, so a thread waits for the signal instead.
+    ended, wake = os.pipe()
+    os.set_blocking(wake, False)
+    signal.set_wakeup_fd(wake)
+    signal.signal(signal.SIGTERM, lambda *_: None)
+    threading.Thread(target=lambda: end(os.read(ended, 1)), daemon=True).start()
     for line in sys.stdin:
         try:
             frame = json.loads(line)
@@ -286,8 +314,7 @@ def main():
             threading.Thread(target=plugin.handle, args=(frame,), daemon=True).start()
         elif waiting := host.waiting.get(frame.get("id")):
             waiting.put(frame)
-    for process in list(plugin.running.values()):
-        ask.stop(process)
+    end()
 
 
 if __name__ == "__main__":

@@ -1,6 +1,6 @@
 id = "jfowlersiai.side-questions"
 name = "Side questions"
-version = "0.3.0"
+version = "0.4.0"
 api_version = 32
 aoe_version = ">=1.30.0, <2.0.0"
 description = "Ask a side question about a structured session, and pick which model answers, without touching the session."
@@ -60,11 +60,11 @@ max = 3600
 [[settings]]
 key = "gemini_blocked_folders"
 label = "Folders Gemini can't be asked about"
-description = "A session in one of these folders, or below it, is never sent to Gemini. One folder per line."
+description = "Add each folder by its full path (/ or ~/). Sessions there, or in another checkout of the same repository, are never sent to Gemini. This does not cover commands you add under Other models."
 type = "string_list"
 
 [[settings]]
 key = "custom"
 label = "Other models"
-description = "One per line, as name = command. The command gets the question and transcript on stdin and prints the answer. It can't change files."
+description = "One per line, as name = command. The command gets the question and transcript on stdin and prints the answer. It can't change files, but it can use the network."
 type = "string_list"

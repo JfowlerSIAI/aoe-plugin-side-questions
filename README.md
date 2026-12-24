@@ -12,11 +12,11 @@ Ask a question about a structured session while it works, and pick which model a
 
 | Start with | Answers |
 |---|---|
-| nothing | The session's own agent and model (Claude and Codex sessions) |
+| nothing | The session's own agent and model (Claude, Codex and Gemini sessions; any other needs a name) |
 | `@fable`, `@opus`, `@sonnet`, `@haiku`, `@claude` | That Claude model |
 | `@astra`, `@sol`, `@gpt-6.2-sol`, `@codex` | The newest Codex model with that name, or that exact model |
 | `@neon`, `@carbon`, `@gemini-4-neon-xhigh`, `@gemini` | That Gemini model, through Google's `agy` command |
-| a name you add | Any other model with a command-line tool |
+| a name you add | Any other model with a command-line tool (built-in names come first) |
 
 Any of them can answer in any structured session: `@neon` in a Codex session, `@opus` in a Gemini one. Codex and Gemini models use the **Reasoning effort** setting (medium by default) unless the name you type includes a level. New Codex and Gemini models work as soon as `codex` and `agy` list them.
 
@@ -26,17 +26,20 @@ A question sees the last five answered side questions of the same session, so fo
 
 ## What the answering model sees
 
-- **Claude, asked about a Claude session:** the full session. It resumes a throwaway copy, so a long session costs that much input each time.
-- **Anyone else:** a transcript with tool results, including the turn in progress. If it is over the size limit (100,000 characters by default), it gets everything you and the agent said, the latest compaction summary, and as many of the newest tool calls as fit. Long tool output is always shortened. 100,000 characters is roughly 25,000 to 33,000 tokens. Gemini gets at most 188,000 bytes, because `agy` silently drops the end of a longer message.
+- **Claude, asked about a Claude session:** everything the session itself sees now, plus its first prompt if it has been compacted. It resumes a throwaway copy, so a long session costs that much input each time.
+- **Anyone else:** a transcript, including the turn in progress. If it is over the size limit (100,000 characters by default, roughly 25,000 to 33,000 tokens), it gets everything you and the agent said, the latest compaction summary, and as many of the newest tool calls as fit. Long tool output is always shortened. If the conversation alone is over the limit, long messages are shortened, and then the oldest are dropped, but never the first prompt. Attachments are named, not sent.
+- **Gemini** gets at most 188,000 bytes, because `agy` silently drops the end of a longer message.
+
+Claude also gets the transcript when the session was switched from another agent, or when Claude's own copy of the conversation is missing or incomplete.
 
 Each answer says what it saw.
 
 ## Privacy and safety
 
 - The transcript, tool output included, goes to whoever runs the model you name: OpenAI, Anthropic or Google.
-- To keep some projects away from Google, list them in **Folders Gemini can't be asked about**. Sessions in those folders are refused, and Gemini can't read those folders from other sessions. It can still see anything another session's transcript quotes from them.
+- To keep some projects away from Google, list them in **Folders Gemini can't be asked about**. Sessions in those folders are refused, and so are sessions in another checkout of the same repository. Gemini can't read any of those from other sessions either. It can still see anything another session's transcript quotes from them, and the list doesn't cover commands you add yourself.
 - Answers can't change files. Codex runs in its read-only sandbox and Claude gets only its Read, Grep and Glob tools. Gemini has no read-only mode, so it runs in a [bubblewrap](https://github.com/containers/bubblewrap) sandbox with commands, file writes and the web refused. None of them can use your MCP servers.
-- A command you add runs in the same bubblewrap sandbox, but it can still use the network and any service on your computer.
+- A command you add runs in the same bubblewrap sandbox. It can't change files or reach local services through their sockets, but it can use the network, including anything listening on `localhost`. Only add commands you trust.
 - Read-only is not the same as project-only. The model is told to stay in the project, but it may be able to read any file you can.
 - AoE's capability list is a statement, not a sandbox. Like every plugin worker, this one runs as you.
 
@@ -51,6 +54,7 @@ aoe plugin install ./aoe-plugin-side-questions
 ## Limits
 
 - Structured sessions only.
+- Pressing **Ask aside** clears the message box in every open tab of that session, because AoE can't limit the change to one tab. An unsent draft in another tab is lost.
 - It is a button, not a `/btw` command, because AoE plugins can't add slash commands to the message box.
 
 ## Tests
