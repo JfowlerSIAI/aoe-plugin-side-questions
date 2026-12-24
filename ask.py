@@ -192,13 +192,15 @@ def touched(session, private):
     in_a_path = re.compile(rf"/(?:{names})(?![\w-]|\.\w)|(?<![\w.$-])(?:{names})/")
     for key, text in (pair for record in session.work for pair in strings(record)):
         returned = key in RESULTS
-        path = Path(text.strip()).expanduser() if text.startswith(("/", "~/")) and len(text) < 4_000 else None
+        path = os.path.expanduser(text.strip())
         text = text.replace("\\", "")
         found = in_a_path.search(LINK.sub(" ", text)) if returned else key != "description" and mention.search(text)
         if not found:
             continue
-        exact = path if path and path.exists() else None
-        inside = next((folder for folder in private if exact and exact.resolve().is_relative_to(folder)), None)
+        exact = path.startswith("/") and os.path.exists(path)
+        # A link can lead into a private folder or out of one, so look at every folder on the way.
+        steps = [step.resolve() for step in (Path(path), *Path(path).parents)] if exact else []
+        inside = next((folder for folder in private if any(step.is_relative_to(folder) for step in steps)), None)
         if inside or not exact:
             return inside or next(folder for folder in private if folder.name == found[0].strip("/"))
     return None
