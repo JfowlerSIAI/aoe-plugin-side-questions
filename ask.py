@@ -177,37 +177,30 @@ def strings(value, key=""):
 
 
 LINK = re.compile(r"https?://[^\s\"'`<>()]+")
-PATH = re.compile(r"[^\s\"'`=:;,|&<>(){}\[\]]+")
 
 
 def touched(session, private):
     """The first private folder that a tool call or background agent in this session may have used.
 
-    Which folder a command reaches can't be worked out reliably, so any mention of a private one's name counts, unless it is part
-    of a full path to another folder that exists. In what a tool returned, only a mention that is part of a path counts.
+    Which files a command reaches can't be worked out reliably, so any mention of a private folder's name counts, unless it is in
+    an argument that is only the full path of something elsewhere. In what a tool returned, a mention has to be part of a path.
     """
     if not private:
         return None
     names = "|".join(re.escape(name) for name in sorted({folder.name for folder in private}, key=len, reverse=True))
     mention = re.compile(rf"(?<![\w.$-])(?:{names})(?![\w-]|\.\w)")
+    in_a_path = re.compile(rf"/(?:{names})(?![\w-]|\.\w)|(?<![\w.$-])(?:{names})/")
     for key, text in (pair for record in session.work for pair in strings(record)):
-        text, returned = text.replace("\\", ""), key in RESULTS
-        if key == "description" or not mention.search(text):
+        returned = key in RESULTS
+        path = Path(text.strip()).expanduser() if text.startswith(("/", "~/")) and len(text) < 4_000 else None
+        text = text.replace("\\", "")
+        found = in_a_path.search(LINK.sub(" ", text)) if returned else key != "description" and mention.search(text)
+        if not found:
             continue
-        if returned:
-            text = LINK.sub(" ", text)
-        words = [word.span() for word in PATH.finditer(text)]
-        for found in mention.finditer(text):
-            if returned and "/" not in (text[found.start() - 1:found.start()], text[found.end():found.end() + 1]):
-                continue
-            start, end = next(((a, b) for a, b in words if a <= found.start() and found.end() <= b), found.span())
-            path = os.path.expanduser(text[start:found.end()])
-            reached = [Path(os.path.realpath(p)) for p in (path, os.path.expanduser(text[start:end])) if p.startswith("/")]  # a link in the rest can lead back
-            inside = next((folder for folder in private if any(p.is_relative_to(folder) for p in reached)), None)
-            # Not the rest of a path that began with a variable or another quoted part, such as '/data' in root + '/data'.
-            full = path.startswith("/") and re.search(r"(^|[\s=:;,|&<>(\[{])" + ("$" if path.rfind("/") == 0 else "[\"'`]?$"), text[max(start - 2, 0):start])
-            if inside or not (full and os.path.exists(path)):
-                return inside or next(folder for folder in private if folder.name == found[0])
+        exact = path if path and path.exists() else None
+        inside = next((folder for folder in private if exact and exact.resolve().is_relative_to(folder)), None)
+        if inside or not exact:
+            return inside or next(folder for folder in private if folder.name == found[0].strip("/"))
     return None
 
 

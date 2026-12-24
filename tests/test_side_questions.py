@@ -355,7 +355,7 @@ class Asking(unittest.TestCase):
         with mock.patch("ask.keep_from_gemini", return_value=private), self.assertRaisesRegex(ask.AskError, "may have used"):
             ask.build(ask.Answerer("gemini", "g", "G"), s, self.row("/w/app"), "q?", [], self.SETTINGS)
 
-    def test_any_mention_of_a_private_folder_counts_unless_it_is_a_full_path_to_another(self):
+    def test_any_mention_of_a_private_folder_counts_unless_it_is_only_a_full_path_elsewhere(self):
         def ran(*commands):
             asked = [command if command.startswith("{") else json.dumps({"command": command}) for command in commands]
             return transcript.fold([prompt("goal"), *(frame("ToolCallStarted", tool_call={"id": str(i), "name": "Bash", "args_preview": text}) for i, text in enumerate(asked))])
@@ -368,6 +368,7 @@ class Asking(unittest.TestCase):
                 (folder / "demo.json").write_text("{}")
             os.symlink(private[1], f"{w}/app/link")
             os.symlink(private[3], f"{w}/app/docs/taxes/current")
+            os.symlink(private[3], f"{w}/app/docs/taxes/my link")
             private.append(Path(w, "app/usr"))
             for commands in (
                     ['cat "Client Data/notes.md"'], ["cat Client\\ Data/notes.md"], ['cd "Client Data" && ls'], ["cat 'Client Data'/a"],
@@ -380,15 +381,17 @@ class Asking(unittest.TestCase):
                     ["git -C backend show HEAD:data/a"], ["cat backend/data/demo.json"], ["cat data/demo.json"], [f"sqlite3 sqlite:///{w}/app/backend/data/live.db"],
                     [f"python3 -c \"open(Path('{w}/app/backend') / 'data' / 'x')\""], [f"node -e \"read(path.join('{w}/app', 'backend/data/x'))\""], ["node -e \"read(root + '/data/x')\""],
                     [f"cat {w}/a*/backend/data/x"], [f"cat {w}/app/$PART/data/x"], [f"cat {w}/app/{{backend,docs}}/data/x"], [f"cat {w}/app/link/../../Old\\ Work/taxes/a"],
-                    ["gh pr view https://github.com/me/taxes/pull/1"], [f"cat {w}/app/docs/taxes/current/a.csv"], ["node -e \"read(root + '/usr/x')\""], ["cat \"$ROOT\"'/usr/x'"]):
+                    ["gh pr view https://github.com/me/taxes/pull/1"], [f"cat {w}/app/docs/taxes/current/a.csv"], ["node -e \"read(root + '/usr/x')\""], ["cat \"$ROOT\"'/usr/x'"],
+                    [f"head {w}/app/docs/taxes/*/a.csv"], [f"cat {w}/app/docs/taxes/demo.json"], ["node -e \"read(root + '/usr/bin/x')\""], [f'{{"file_path": "{w}/app/docs/taxes/current/demo.json"}}'],
+                    [f'{{"file_path": "{w}/app/docs/taxes/my link/demo.json"}}'], [f'{{"path": "{w}/app/docs/taxes", "command": "cat taxes/a"}}']):
                 self.assertTrue(ask.touched(ran(*commands), private), commands)
             for commands in (
-                    ["ls /usr/bin"], ['cat "Client Database/docs.md"'], ['cat "../Old Work/taxes-guide/a"'], ['cat "../Old Work/other/a"'], ["cat data.json; echo $data; x.data"],
-                    [f"cat {w}/app/docs/taxes/demo.json"], [f"cat {w}/app/frontend/data/gone.json"], [f"python3 -c \"open('{w}/app/frontend/data/x')\""],
+                    ['cat "Client Database/docs.md"'], ['cat "../Old Work/taxes-guide/a"'], ['cat "../Old Work/other/a"'], ["cat data.json; echo $data; x.data"],
+                    [f'{{"file_path": "{w}/app/docs/taxes/demo.json"}}'], [f'{{"path": "{w}/app/docs/taxes/"}}'],
                     [f'{{"workdir": "{w}/app/frontend/data", "cmd": "cat demo.json"}}']):
                 self.assertFalse(ask.touched(ran(*commands), private), commands)
             for output, counts in (("../Old Work/taxes/a.txt:3: total", True), ("taxes/a.txt:3: total", True), ("backend/data/a: x", True), ("Client Data/a.txt", True),
-                                   (f"{w}/app/backend/data/a", True), (f"{w}/app/frontend/data/a", False), ("https://example.com/taxes/a", False),
+                                   (f"{w}/app/backend/data/a", True), (f"{w}/app/frontend/data", False), ("/taxes: 3", True), ("https://example.com/taxes/a", False),
                                    ("Client Data is a phrase about data and taxes", False)):
                 self.assertEqual(bool(ask.touched(transcript.fold([prompt("goal"), *tool("t", output)]), private)), counts, output)
 
