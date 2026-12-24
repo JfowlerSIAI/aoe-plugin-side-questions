@@ -27,7 +27,8 @@ class Session:
     agent: str = ""  # set once the session has been switched to another agent
     clears: int = 0
     compacted: bool = False
-    span: tuple = (0, 0)  # AoE's numbers for the first and last thing in the history
+    summaries: dict = field(default_factory=dict)  # by compaction
+    work: list = field(default_factory=list)  # everything AoE recorded about tools and background agents, as it was
 
 
 def clip(text, limit):
@@ -47,18 +48,15 @@ def user_text(body):
 
 def fold(lines):
     s = Session()
-    tools = {}
-    first = 0
+    tools, streamed = {}, {}
     for line in lines:
         if not line.strip():
             continue
         line = json.loads(line)
         event, seq = line.get("event"), line.get("seq") or 0
-        first = first or seq
-        s.span = (first, seq)
         if event == "SessionCleared":
             # The agent no longer knows what came before, so neither should the answer.
-            s = Session(model=s.model, agent=s.agent, clears=s.clears + 1, span=s.span)
+            s = Session(model=s.model, agent=s.agent, clears=s.clears + 1)
             tools = {}
             continue
         if event == "ConversationCompacted":
@@ -66,6 +64,8 @@ def fold(lines):
         if not isinstance(event, dict):
             continue
         kind, body = next(iter(event.items()))
+        if kind.startswith(("Tool", "Background", "Subagent", "Workflow", "Diff", "Approval")):
+            s.work.append(body)
         if kind in ("UserPromptSent", "UserDiffCommentsPrompt"):
             if not body.get("synthesized"):
                 id = body.get("prompt_id")
@@ -74,9 +74,11 @@ def fold(lines):
                 s.turns.append(Turn(user_text(body), id or f"user-seq-{seq}", seq))
             continue
         if kind == "PromptHandoffFailed":
+            failure = body.get("failure") or {}
             for turn in s.turns:
-                if turn.id == body.get("row_id") and turn.seq == (body.get("failure") or {}).get("attempt", turn.seq):
-                    turn.prompt += "\n[AoE couldn't deliver this message, so the agent never saw it.]"
+                if turn.id == body.get("row_id") and turn.seq == failure.get("attempt", turn.seq):
+                    turn.prompt += "\n[AoE couldn't deliver this message, so the agent never saw it.]" if failure.get("outcome") == "refused" \
+                        else "\n[AoE couldn't confirm that the agent got this message.]"
             continue
         if kind == "AgentSwitched":
             s.agent = "claude" if body.get("to") == "claude-code" else body.get("to") or ""
@@ -100,9 +102,10 @@ def fold(lines):
             s.model = next((o.get("current_value") or "" for o in options if "model" in (o.get("category"), o.get("id"))), "")
             continue
         if kind == "ConversationCompactionSummary":
-            s.summary = body.get("text") or ""
+            s.summaries[body.get("compaction_id")] = body.get("text")  # the same one can come again, corrected or emptied
+            s.summary = next(filter(None, reversed(s.summaries.values())), "")
             continue
-        if kind not in ("AgentMessageChunk", "ElicitationResolved", "ToolCallStarted", "ToolCallUpdated", "ToolCallContent",
+        if kind not in ("PromptRuntimeError", "AgentStartupError", "PromptRejected", "AgentMessageChunk", "ElicitationResolved", "ToolCallStarted", "ToolCallUpdated", "ToolCallContent",
                         "ToolCallCompleted"):
             continue
         if not s.turns:
@@ -114,6 +117,8 @@ def fold(lines):
                 items[-1][1] += body.get("text") or ""
             else:
                 items.append(["agent", body.get("text") or "", message])
+        elif kind in ("PromptRuntimeError", "AgentStartupError", "PromptRejected"):
+            items.append(["error", body.get("message") or body.get("reason") or "", None])
         elif kind == "ElicitationResolved":
             if answers := body.get("answers"):
                 items.append(["user", "\n".join(f"{a['question']}: {a['answer']}" for a in answers), None])
@@ -121,8 +126,12 @@ def fold(lines):
             call = body["tool_call"]
             tool = {"title": call.get("name") or "Tool", "args": call.get("args_preview") or "", "state": "running",
                     "diffs": call.get("diffs")}
-            tools[call["id"]] = tool
-            items.append(["tool", tool])
+            again = tools.get(call["id"])
+            if again and again["state"] == "running":  # AoE can announce a call a second time, after approval
+                again.update({k: v for k, v in tool.items() if v})
+            else:
+                tools[call["id"]] = tool
+                items.append(["tool", tool])
         else:
             id = body.get("tool_call_id")
             tool = tools.get(id)
@@ -135,10 +144,12 @@ def fold(lines):
                 tool["args"] = body.get("args_preview") or tool["args"]
                 tool["diffs"] = body.get("diffs") or tool.get("diffs")
             elif kind == "ToolCallContent":
-                tool["output"] = body.get("content") or ""
+                streamed[id] = body.get("content") or ""
+                if tool["state"] == "running":
+                    tool["output"] = streamed[id]
             else:
                 tool["state"] = "failed" if body.get("is_error") else "done"
-                tool["output"] = body.get("content") or tool.get("output") or ""
+                tool["output"] = body.get("content") or streamed.pop(id, "")
     return s
 
 
@@ -189,27 +200,33 @@ def handoff(session, limit):
     Tool calls are most of a transcript and age fastest: the model can open a file again, but not an old message.
     """
     turns = session.turns
+    title = "## Summary the agent wrote when its context was compacted\n\n"
     if not turns:
-        return "", "an empty session"
+        return (title + clip(session.summary, limit - 100), "the compaction summary") if session.summary else ("", "an empty session")
     parts = []  # (is_tool, text), in order
     for number, turn in enumerate(turns, 1):
         parts.append((False, f"## Turn {number} of {len(turns)}\n\n[user] {turn.prompt}"))
         for item in turn.items:
             parts.append((True, render_tool(item[1], whole=True)) if item[0] == "tool" else (False, f"[{item[0]}] {item[1]}"))
     everything = f"all {len(turns)} turns" if len(turns) > 1 else "the only turn"
-    if size(text for _, text in parts) <= limit:
-        return "\n\n".join(text for _, text in parts), everything
+    extra = []
+    if session.summary:  # it can cover things from before AoE's own record starts
+        everything += " + the compaction summary"
+        extra = [(False, title + session.summary)]
+    whole = lambda parts: "\n\n".join(text for _, text in [parts[0], *extra, *parts[1:]])
+    if len(whole(parts)) <= limit:
+        return whole(parts), everything
     short = iter([render_tool(item[1]) for turn in turns for item in turn.items if item[0] == "tool"])
     cut = [(is_tool, next(short) if is_tool else text) for is_tool, text in parts]
     notes = ", long tool output shortened" if cut != parts else ""
     parts = cut
-    if size(text for _, text in parts) <= limit:
-        return "\n\n".join(text for _, text in parts), everything + notes
+    if len(whole(parts)) <= limit:
+        return whole(parts), everything + notes
     said = [text for is_tool, text in parts if not is_tool]
     tools = [text for is_tool, text in parts if is_tool]
 
     room = limit - 300  # for the notes below
-    whole = said
+    uncut = said
     if size(said) > room:
         longest = max(widest(said, room), MESSAGE_CHARS)
         said = [clip(text, longest) for text in said]
@@ -224,14 +241,14 @@ def handoff(session, limit):
             kept.insert(0, clip(said[len(said) - talk - 1], left - 2))
         said = [first, *kept]
     talk = len(said) - 1
-    if said != [whole[0], *whole[len(whole) - talk:]]:
+    if said != [uncut[0], *uncut[len(uncut) - talk:]]:
         notes = ", long messages shortened" + notes
     first, said = said[0], said[1:]
     room -= len(first) + 2 + size(said)
     summary = ""
     if session.summary:
         text = clip(session.summary, min(SUMMARY_CHARS, max(room // 2, 1_000)))
-        text = f"## Summary the agent wrote when its context was compacted\n\n{text}"
+        text = title + text
         if len(text) + 2 <= room:
             summary = text
             room -= len(text) + 2

@@ -15,7 +15,7 @@ KEEP = 20  # exchanges per session
 FOLLOW_UPS = 5  # earlier exchanges a new question sees
 PANE_BYTES = 60_000  # the host's cap is 64 KiB
 STORED_SESSIONS = 60  # the host's cap is 64 keys
-DRAFT_CHARS = 4_000
+DRAFT_BYTES = 15_000  # the host's cap is 16 KiB
 WHERE = "Answers are in the Side questions pane. Open it from the small arrow at the top right."
 HELP = (
     "Type a question in the message box, then press **Ask aside** instead of Send. The session never sees it.\n\n"
@@ -126,6 +126,8 @@ class Plugin:
     # What the dashboard shows
 
     def set_ui(self, slot, id, sid, payload):
+        if payload and sid not in self.rows:
+            return  # it was archived or deleted meanwhile
         method = "ui.state.set" if payload else "ui.state.remove"
         params = {"slot": slot, "id": id, "session_id": sid, **({"payload": payload} if payload else {})}
         self.host.call(method, params)
@@ -153,6 +155,7 @@ class Plugin:
     def render(self, sid):
         with self.lock:
             exchanges = [dict(e) for e in reversed(self.exchanges.get(sid, []))]
+        exchanges.sort(key=lambda e: e["state"] != "running")  # those have the Stop button
         if not exchanges:
             return {"title": "Side questions", "default_location": "right", "blocks": [{"kind": "markdown", "text": HELP}]}
         blocks, used = [], 0
@@ -213,13 +216,13 @@ class Plugin:
             self.refresh_sessions()  # after the history, so Gemini's folder check sees where the session is now
             row = self.rows[sid]
             settings = self.settings()
-            # None from before a /clear, or from a history AoE has since replaced.
+            # None from before a /clear, or from another conversation this session has had.
             earlier = [x for x in earlier if x.get("clears", 0) == session.clears
-                       and session.span[0] <= x.get("seq", session.span[1]) <= session.span[1]]
+                       and x.get("native", session.native_id) == session.native_id]
             answerer = ask.resolve(name, session.agent or row["tool"], session.model, settings)
             argv, prompt, saw = ask.build(answerer, session, row, e["question"], earlier, settings)
             with self.lock:
-                e.update(who=answerer.label, saw=saw, clears=session.clears, seq=session.span[1])
+                e.update(who=answerer.label, saw=saw, clears=session.clears, native=session.native_id)
             self.guard(self.push_pane, sid)
 
             def started(process):
@@ -227,7 +230,16 @@ class Plugin:
                 if e["state"] != "running":  # "Stop" was pressed before there was a process to end
                     ask.stop(process)
 
-            answer, state = ask.run(answerer, argv, prompt, row["project_path"], settings["timeout_secs"], started), "done"
+            attempt = lambda: ask.run(answerer, argv, prompt, row["project_path"], settings["timeout_secs"], started)
+            try:
+                answer, state = attempt(), "done"
+            except ask.AskError:
+                if "--resume" not in argv or e["state"] != "running":
+                    raise
+                session.native_whole = False  # Claude couldn't reopen its own copy, or it has no room left: AoE's will do
+                argv, prompt, saw = ask.build(answerer, session, row, e["question"], earlier, settings)
+                answer, state = attempt(), "done"
+                e["saw"] = saw
             e["who"] = answerer.label  # Claude's says which model it really was
         except ask.AskError as error:
             answer, state = str(error), "failed"
@@ -239,6 +251,10 @@ class Plugin:
         with self.lock:
             if e["state"] == "running":  # "Stop" already settled it otherwise
                 e.update(answer=answer, state=state, seconds=round(time.monotonic() - began))
+            # Newest answer first, so one that took long isn't the first to be dropped.
+            if e in (kept := self.exchanges.get(sid, [])):
+                kept.remove(e)
+                kept.append(e)
         self.guard(self.save, sid)
         self.guard(self.push_status, sid, "Aside answered" if e["state"] == "done" else "Aside failed",
                    "success" if e["state"] == "done" else "warn")
@@ -263,8 +279,12 @@ class Plugin:
 
     def insert(self, sid, params):
         if e := self.find(sid, params):
-            text = f"{e['who']}, asked on the side \"{e['question']}\", said:\n\n{e['answer']}"
-            self.edit_draft(sid, "insert-text", text if len(text) <= DRAFT_CHARS else text[:DRAFT_CHARS] + "\n[cut]")
+            question, answer, cut = e["question"], e["answer"], ""
+            if len(question) > 300:
+                question = question[:300] + "..."
+            while size(answer) > DRAFT_BYTES - 2_000:
+                answer, cut = answer[:len(answer) * 9 // 10], "\n[cut]"
+            self.edit_draft(sid, "insert-text", f"{e['who']}, asked on the side \"{question}\", said:\n\n{answer}{cut}")
         self.push_pane(sid)
 
     def clear(self, sid, _params):

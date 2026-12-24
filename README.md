@@ -18,11 +18,11 @@ Ask a question about a structured session while it works, and pick which model a
 | `@neon`, `@carbon`, `@gemini-4-neon-xhigh`, `@gemini` | That Gemini model, through Google's `agy` command |
 | a name you add | Any other model with a command-line tool (your names come before the built-in ones) |
 
-Any of them can answer in any structured session: `@neon` in a Codex session, `@opus` in a Gemini one. Every model runs at the **Reasoning effort** setting, medium by default, whatever level the session or your own settings use. If a Gemini model doesn't have that level, the nearest one is used. A name you type with a level in it, such as `@gemini-4-neon-xhigh`, keeps that level, and a model you add runs however its command says. Each answer is headed with the model that gave it. New Codex and Gemini models work as soon as `codex` and `agy` list them.
+Any of them can answer in any structured session: `@neon` in a Codex session, `@opus` in a Gemini one. Every model runs at the **Reasoning effort** setting, medium by default, whatever level the session or your own settings use. If a model doesn't have that level, the nearest one is used. A name you type with a level in it, such as `@gemini-4-neon-xhigh`, keeps that level, and a model you add runs however its command says. Each answer is headed with the model that gave it. New Codex and Gemini models work as soon as `codex` and `agy` list them.
 
 To add another model, put a line in the **Other models** setting, as `name = command`. The command gets the question and transcript on standard input and prints its answer. For example, `qwen = ollama run --hidethinking qwen3` makes `@qwen` work. If the model has a small context window, lower the **Transcript size limit**, or its tool may quietly drop part of the transcript.
 
-A question sees up to five of the last answered side questions of the same session, so follow-ups work.
+A question sees up to five of the last answered side questions about the same conversation, so follow-ups work.
 
 ## What the answering model sees
 
@@ -30,15 +30,15 @@ A question sees up to five of the last answered side questions of the same sessi
 - **Anyone else:** the whole transcript, including the turn in progress. If that is over the size limit (100,000 characters by default, roughly 25,000 to 33,000 tokens), long tool output is shortened first. If it is still over, it gets everything you and the agent said, the latest compaction summary, and as many of the newest tool calls as fit. If the conversation alone is over the limit, long messages are shortened, and then the oldest are dropped, except the first prompt. Attachments are named, not sent.
 - **Gemini** gets at most 188,000 bytes, because `agy` silently drops the end of a longer message.
 
-Claude also gets the transcript when the session was switched from another agent, or when Claude's own copy of the conversation is missing or incomplete.
+Claude also gets the transcript when the session was switched from another agent, or when Claude's own copy of the conversation is missing, incomplete or won't open.
 
 Each answer says what it saw.
 
 ## Privacy and safety
 
 - The transcript, tool output included, goes to whoever runs the model you name: OpenAI, Anthropic or Google.
-- To keep some projects away from Google, list them in **Folders Gemini can't be asked about**. Sessions in those folders are refused, and so are sessions in the same folder of another checkout of the repository. If a folder on the list is missing or mistyped, Gemini is refused everywhere until you fix it. Gemini can't read any of those from other sessions either, and a session whose tool calls name one of them is refused, because its transcript may quote it. What this can't catch: something from those folders that you pasted, that another model quoted in a side answer, or that a tool fetched without naming the folder. The list doesn't cover commands you add yourself.
-- Answers can't change files. Codex runs in its read-only sandbox, without the commands you have told it to always allow, and Claude gets only its Read, Grep and Glob tools. Gemini has no read-only mode, so it runs in a [bubblewrap](https://github.com/containers/bubblewrap) sandbox with commands, file writes and the web refused. None of them can use your MCP servers.
+- To keep some projects away from Google, list them in **Folders Gemini can't be asked about**. Sessions in those folders are refused, and so are sessions in the same folder of another git worktree of the repository. A separate clone needs its own line. If a folder on the list is missing or mistyped, Gemini is refused everywhere until you fix it. Gemini can't read any of those from other sessions either, and a session whose tool calls name one of them is refused, because its transcript may quote it. What this can't catch: something from those folders that you pasted, that another model quoted in a side answer, that a tool fetched without naming the folder, or that a session in a Docker sandbox read. The list doesn't cover commands you add yourself.
+- Answers can't change files. Codex runs in its read-only sandbox, without the commands you have told it to always allow (rules and MCP servers an administrator set for the whole machine still apply), and Claude gets only its Read, Grep and Glob tools. Gemini has no read-only mode, so it runs in a [bubblewrap](https://github.com/containers/bubblewrap) sandbox with commands, file writes and the web refused. None of them can use your own MCP servers.
 - A command you add runs in the same bubblewrap sandbox. It can't change files or reach AoE's or the system's service sockets, but it can use the network, including anything listening on `localhost`. Only add commands you trust.
 - Read-only is not the same as project-only. The model is told to stay in the project, but it may be able to read any file you can.
 - AoE's capability list is a statement, not a sandbox. Like every plugin worker, this one runs as you.

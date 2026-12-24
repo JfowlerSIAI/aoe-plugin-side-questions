@@ -60,7 +60,7 @@ max = 3600
 [[settings]]
 key = "gemini_blocked_folders"
 label = "Folders Gemini can't be asked about"
-description = "Add each folder by its full path (/ or ~/). Sessions there, or in another checkout of the same repository, are never sent to Gemini. This does not cover commands you add under Other models."
+description = "Add each folder by its full path (/ or ~/). Sessions there, in another git worktree of it, or whose tool calls name it are never sent to Gemini. A separate clone needs its own line. This does not cover commands you add under Other models."
 type = "string_list"
 
 [[settings]]
