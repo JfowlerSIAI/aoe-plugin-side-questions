@@ -57,6 +57,11 @@ def question_text(asked):
     for question in asked.get("questions") or []:
         title = question.get("title") or question.get("field_key") or ""
         lines += [text for text in (title, question.get("description")) if text and [text] != lines[-1:]]  # often the message again
+        if question.get("kind") == "multi_select":
+            least, most = question.get("min_items"), question.get("max_items")
+            lines.append("(pick any" + (f", at least {least}" if least else "") + (f", at most {most}" if most else "") + ")")
+        elif question.get("options"):
+            lines.append("(pick one)")
         lines += [option_text(option.get("label") or option.get("value"), option.get("description"), option.get("preview")) for option in question.get("options") or []]
     return "\n".join(["[asks the user]", *lines])
 
@@ -155,33 +160,33 @@ def fold(lines):
             asked = body.get("elicitation") or {}
             items.append(["agent", question_text(asked), asked.get("nonce")])
             s.work.append({"question": items[-1][1]})
-            pending[asked.get("nonce")] = items[-1]
+            pending[asked.get("nonce")] = items[-1], {"Accepted": "[the user accepted]"}, "[not answered]"
         elif kind == "ApprovalRequested":  # an ordinary one is only a tool call that hasn't run yet
             asked = body.get("approval") or {}
-            if asked.get("plan"):
-                items.append(["agent", f"[asks the user to approve this plan]\n{asked['plan']}", asked.get("nonce")])
-                pending[asked.get("nonce")] = items[-1]
-            elif asked.get("choice"):
-                options = [option_text(option.get("name"), option.get("preview")) for option in asked.get("options") or []]
-                items.append(["agent", "\n".join(["[asks the user to pick one]", *options]), asked.get("nonce")])
-                pending[asked.get("nonce")] = items[-1]
-        elif kind == "ApprovalResolved":
-            if item := pending.pop(body.get("nonce"), None):
-                decision = body.get("decision")
-                item[1] += "\n[not answered]" if decision == "Cancelled" else "\n[the user picked one; AoE doesn't record which]" if "pick one" in item[1][:30] \
-                    else "\n[the user said no]" if decision == "Deny" else "\n[the user said yes]"
+            call, plan = asked.get("tool_call") or {}, asked.get("plan")
+            if asked.get("choice"):
+                lines = ["[asks the user to pick one]", plan or call.get("args_preview") or call.get("name") or ""]  # an agent can put the question in the arguments
+                lines += [option_text(option.get("name"), option.get("preview")) for option in asked.get("options") or []]
+                ends = {"Cancelled": "[not answered]"}, "[the user picked one; AoE doesn't record which]"
+            elif plan:
+                lines = ["[asks the user to approve this plan]", plan]
+                ends = {"Cancelled": "[not answered]", "Deny": "[the user said no]"}, "[the user said yes]"
+            else:
+                continue
+            items.append(["agent", "\n".join(lines), asked.get("nonce")])
+            pending[asked.get("nonce")] = items[-1], *ends
         elif kind == "BackgroundAgentCompleted":
             agent = agents.setdefault(body.get("agent_id"), {"title": "Background agent", "args": ""})
             if "state" not in agent:  # it can be reported twice
                 items.append(["tool", agent])
             agent.update(state={"completed": "done"}.get(body.get("status"), body.get("status") or "done"),
                          output=body.get("result") or body.get("warning") or agent.get("output") or "")
-        elif kind == "ElicitationResolved":
+        elif kind in ("ElicitationResolved", "ApprovalResolved"):
+            item, ends, otherwise = pending.pop(body.get("nonce"), (None, {}, ""))
             if answers := body.get("answers"):
                 items.append(["user", "\n".join(f"{a['question']}: {a['answer']}" for a in answers), None])
-            elif item := pending.get(body.get("nonce")):
-                item[1] += "\n[not answered]" if body.get("outcome") != "Accepted" else "\n[the user accepted]"
-            pending.pop(body.get("nonce"), None)
+            elif item:
+                item[1] += "\n" + ends.get(body.get("outcome") or body.get("decision"), otherwise)
         elif kind == "ToolCallStarted":
             call = body["tool_call"]
             tool = {"title": call.get("name") or "Tool", "args": call.get("args_preview") or "", "state": "running",

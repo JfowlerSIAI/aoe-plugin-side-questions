@@ -143,7 +143,7 @@ class Transcript(unittest.TestCase):
                  frame("ApprovalRequested", approval={"nonce": "m", "plan": plan, "tool_call": {}}), frame("ApprovalRequested", approval={"nonce": "o", "tool_call": {}}),
                  frame("ElicitationRequested", elicitation=asked)]
         text, saw = transcript.handoff(transcript.fold(lines), 100_000)
-        for part in ("[asks the user]\nWhich one?\n- Postgres\n  the usual\n- SQLite", plan, "Background agent: Look around\nFOUND IT", "WHOLE TASK", "[plan] - [Done] Migrate"):
+        for part in ("[asks the user]\nWhich one?\n(pick one)\n- Postgres\n  the usual\n- SQLite", plan, "Background agent: Look around\nFOUND IT", "WHOLE TASK", "[plan] - [Done] Migrate"):
             self.assertEqual(text.count(part), 1, part[-50:])
         self.assertEqual((text.count("[plan]"), text.count("Background agent"), "FIRST" in text, saw), (1, 1, False, "the only turn"))
         self.assertNotIn("[plan]", transcript.handoff(transcript.fold([*lines, step(None)]), 100_000)[0])
@@ -153,16 +153,18 @@ class Transcript(unittest.TestCase):
         sent = lambda *lines: transcript.handoff(transcript.fold([prompt("goal"), *lines]), 100_000)[0]
         ask_user = lambda nonce, **asked: frame("ElicitationRequested", elicitation={"nonce": nonce, "message": "Set up", **asked})
         both = [{"value": "p", "label": "Postgres", "preview": "PREVIEW"}, {"value": "s", "label": "SQLite"}]
-        text = sent(ask_user("n", questions=[{"field_key": "a", "title": "Production?", "options": both}, {"field_key": "b", "title": "Local?", "options": both},
+        text = sent(ask_user("n", questions=[{"field_key": "a", "title": "Production?", "options": both}, {"field_key": "b", "title": "Local?", "options": both, "kind": "multi_select", "min_items": 1, "max_items": 2},
                                              {"field_key": "region", "options": []}]))
-        self.assertIn("Set up\nProduction?\n- Postgres\n  PREVIEW\n- SQLite\nLocal?\n- Postgres\n  PREVIEW\n- SQLite\nregion", text)
+        self.assertIn("Set up\nProduction?\n(pick one)\n- Postgres\n  PREVIEW\n- SQLite\nLocal?\n(pick any, at least 1, at most 2)\n- Postgres\n  PREVIEW\n- SQLite\nregion", text)
         self.assertNotIn("answered", text)
         text = sent(ask_user("n", mode="url", url="https://example.com/?code=SECRET", questions=[]), frame("ElicitationResolved", nonce="n", outcome="Declined"))
         self.assertEqual(("SECRET" in text, "a link to open" in text, "[not answered]" in text), (False, True, True))
-        pick = frame("ApprovalRequested", approval={"nonce": "c", "choice": True, "tool_call": {}, "options": [{"option_id": "1", "name": "Alpha", "kind": "allow_once", "preview": "DETAIL"},
+        pick = lambda **extra: frame("ApprovalRequested", approval={"nonce": "c", "choice": True, **extra, "options": [{"option_id": "1", "name": "Alpha", "kind": "allow_once", "preview": "DETAIL"},
                                                                                                                 {"option_id": "2", "name": "Bravo", "kind": "allow_once"}]})
-        self.assertTrue(sent(pick).endswith("[asks the user to pick one]\n- Alpha\n  DETAIL\n- Bravo"))
-        self.assertIn("doesn't record which", sent(pick, frame("ApprovalResolved", nonce="c", decision="Allow")))
+        for extra, asks in (({"tool_call": {"name": "Pi select", "args_preview": '{"message": "Which plan?"}'}}, '{"message": "Which plan?"}'), ({"plan": "PLAN A OR B"}, "PLAN A OR B")):
+            self.assertTrue(sent(pick(**extra)).endswith(f"[asks the user to pick one]\n{asks}\n- Alpha\n  DETAIL\n- Bravo"))
+            for decision, says in (("Allow", "doesn't record which]"), ("Deny", "doesn't record which]"), ("Cancelled", "[not answered]")):
+                self.assertTrue(sent(pick(**extra), frame("ApprovalResolved", nonce="c", decision=decision)).endswith(says))
         plan = frame("ApprovalRequested", approval={"nonce": "p", "plan": "PLAN", "tool_call": {}})
         for decision, says in (("Allow", "yes"), ("Deny", "no"), ("Cancelled", "[not answered]")):
             self.assertIn(says, sent(plan, frame("ApprovalResolved", nonce="p", decision=decision)).rpartition("PLAN")[2])
