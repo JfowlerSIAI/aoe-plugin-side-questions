@@ -164,7 +164,7 @@ def box(cwd, *hidden):
     """A bubblewrap prefix under which no file can be changed and the `hidden` folders look empty."""
     if not shutil.which("bwrap"):
         raise AskError("This model needs the `bwrap` sandbox to keep it read-only, and it isn't installed. "
-                       "On Ubuntu or Debian: `sudo apt install bubblewrap`.")
+                       "It is Linux only. On Ubuntu or Debian: `sudo apt install bubblewrap`.")
     cwd = os.path.realpath(cwd)  # bwrap can't mount onto a path that goes through a link
     aoe = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "agent-of-empires"
     argv = ["bwrap", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp"]

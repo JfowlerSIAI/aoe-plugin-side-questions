@@ -45,11 +45,13 @@ Each answer says what it saw.
 
 ## Install
 
-Needs AoE 1.30 or newer, Python 3.10 or newer, and at least one of `claude`, `codex` and `agy` installed and signed in. Gemini and models you add also need `bwrap` (Linux only; on Ubuntu, `sudo apt install bubblewrap`).
+Needs AoE 1.30 or newer, Python 3.10 or newer, and at least one of `claude`, `codex` and `agy` installed and signed in. Gemini and models you add also need `bwrap`, which is Linux only (on Ubuntu, `sudo apt install bubblewrap`). It has been used on Linux with AoE 1.30.0; on a Mac, Claude and Codex should work but nobody has tried it yet.
 
 ```sh
-aoe plugin install ./aoe-plugin-side-questions
+aoe plugin install gh:JfowlerSIAI/aoe-plugin-side-questions
 ```
+
+Or search for "side questions" in the dashboard, under Settings > Plugins. Reload any session page that was already open. There is nothing else to set up: it uses the accounts those tools are signed in to, and their usage limits.
 
 ## Limits
 
