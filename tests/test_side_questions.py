@@ -143,11 +143,37 @@ class Transcript(unittest.TestCase):
                  frame("ApprovalRequested", approval={"nonce": "m", "plan": plan, "tool_call": {}}), frame("ApprovalRequested", approval={"nonce": "o", "tool_call": {}}),
                  frame("ElicitationRequested", elicitation=asked)]
         text, saw = transcript.handoff(transcript.fold(lines), 100_000)
-        for part in ("[asks the user] Which one?\n- Postgres: the usual\n- SQLite", plan, "Background agent: Look around\nFOUND IT", "WHOLE TASK", "[plan] - [Done] Migrate"):
+        for part in ("[asks the user]\nWhich one?\n- Postgres\n  the usual\n- SQLite", plan, "Background agent: Look around\nFOUND IT", "WHOLE TASK", "[plan] - [Done] Migrate"):
             self.assertEqual(text.count(part), 1, part[-50:])
         self.assertEqual((text.count("[plan]"), text.count("Background agent"), "FIRST" in text, saw), (1, 1, False, "the only turn"))
         self.assertNotIn("[plan]", transcript.handoff(transcript.fold([*lines, step(None)]), 100_000)[0])
         self.assertEqual(transcript.fold([step("Done")]).turns, [])
+
+    def test_questions_keep_all_their_options_and_say_how_they_ended(self):
+        sent = lambda *lines: transcript.handoff(transcript.fold([prompt("goal"), *lines]), 100_000)[0]
+        ask_user = lambda nonce, **asked: frame("ElicitationRequested", elicitation={"nonce": nonce, "message": "Set up", **asked})
+        both = [{"value": "p", "label": "Postgres", "preview": "PREVIEW"}, {"value": "s", "label": "SQLite"}]
+        text = sent(ask_user("n", questions=[{"field_key": "a", "title": "Production?", "options": both}, {"field_key": "b", "title": "Local?", "options": both},
+                                             {"field_key": "region", "options": []}]))
+        self.assertIn("Set up\nProduction?\n- Postgres\n  PREVIEW\n- SQLite\nLocal?\n- Postgres\n  PREVIEW\n- SQLite\nregion", text)
+        self.assertNotIn("answered", text)
+        text = sent(ask_user("n", mode="url", url="https://example.com/?code=SECRET", questions=[]), frame("ElicitationResolved", nonce="n", outcome="Declined"))
+        self.assertEqual(("SECRET" in text, "a link to open" in text, "[not answered]" in text), (False, True, True))
+        pick = frame("ApprovalRequested", approval={"nonce": "c", "choice": True, "tool_call": {}, "options": [{"option_id": "1", "name": "Alpha", "kind": "allow_once", "preview": "DETAIL"},
+                                                                                                                {"option_id": "2", "name": "Bravo", "kind": "allow_once"}]})
+        self.assertTrue(sent(pick).endswith("[asks the user to pick one]\n- Alpha\n  DETAIL\n- Bravo"))
+        self.assertIn("doesn't record which", sent(pick, frame("ApprovalResolved", nonce="c", decision="Allow")))
+        plan = frame("ApprovalRequested", approval={"nonce": "p", "plan": "PLAN", "tool_call": {}})
+        for decision, says in (("Allow", "yes"), ("Deny", "no"), ("Cancelled", "[not answered]")):
+            self.assertIn(says, sent(plan, frame("ApprovalResolved", nonce="p", decision=decision)).rpartition("PLAN")[2])
+
+    def test_the_plan_sent_is_the_one_the_agent_is_on(self):
+        plan = lambda id: frame("PlanUpdated", plan={"plan_id": id, "version": 1, "steps": [{"id": "1", "title": f"STEP {id}", "status": "Pending"}]})
+        gone = lambda id: frame("PlanRemoved", plan_id=id)
+        for lines, kept in (([plan("a"), plan("b")], "STEP b"), ([plan("a"), plan("b"), gone("a")], "STEP b"), ([plan("a"), gone("a")], ""),
+                            ([plan("a"), frame("AgentSwitched", **{"from": "claude", "to": "codex"})], "")):
+            text = transcript.handoff(transcript.fold([prompt("goal"), *lines]), 100_000)[0]
+            self.assertEqual(text.partition("[plan] - [Pending] ")[2], kept)
 
     def test_nothing_from_before_a_clear_is_sent(self):
         s = transcript.fold([prompt("secret"), json.dumps({"seq": 2, "event": "SessionCleared"}), prompt("new")])
@@ -366,6 +392,8 @@ class Asking(unittest.TestCase):
         self.assertTrue(seen("ToolCallCompleted", tool_call_id="a", content="private/a.txt: x"))
         self.assertTrue(seen("ToolCallUpdated", tool_call_id="a", args_preview="{}", prompt="Read /w/app/private/a.txt"))
         self.assertTrue(seen("BackgroundAgentCompleted", agent_id="a", status="completed", tools=[{"name": "Read", "title": "~/secret/a.txt"}]))
+        self.assertTrue(seen("ElicitationRequested", elicitation={"nonce": "n", "message": "It says SECRET in ~/secret/a.txt. Go on?", "questions": []}))
+        self.assertTrue(seen("PlanUpdated", plan={"plan_id": "p", "version": 1, "steps": [{"id": "1", "title": "Read ~/secret/a.txt", "status": "Pending"}]}))
         cleared = transcript.fold([prompt("a"), *tool("t", "~/secret/a.txt"), json.dumps({"seq": 2, "event": "SessionCleared"}), prompt("b")])
         self.assertFalse(ask.touched(cleared, private))
         s = transcript.fold([prompt("goal"), *tool("t", "grep: ~/secret/a.txt: SECRET")])

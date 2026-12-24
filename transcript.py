@@ -46,17 +46,24 @@ def user_text(body):
     return "\n".join([text, *(f"[attached, not shown here: {name}]" for name in files)]).strip()
 
 
+def option_text(name, *details):
+    return "\n".join([f"- {name}", *(f"  {detail}" for detail in details if detail)])
+
+
 def question_text(asked):
-    lines = [asked.get("message"), asked.get("title"), asked.get("description"), asked.get("url")]
+    lines = list(dict.fromkeys(filter(None, [asked.get("message"), asked.get("title"), asked.get("description")])))
+    if asked.get("url"):
+        lines.append("[with a link to open, not shown here because it can hold a sign-in code]")
     for question in asked.get("questions") or []:
-        lines += [question.get("title"), question.get("description")]
-        lines += [": ".join(filter(None, [f"- {option.get('label') or option.get('value')}", option.get("description")])) for option in question.get("options") or []]
-    return "[asks the user] " + "\n".join(dict.fromkeys(filter(None, lines)))
+        title = question.get("title") or question.get("field_key") or ""
+        lines += [text for text in (title, question.get("description")) if text and [text] != lines[-1:]]  # often the message again
+        lines += [option_text(option.get("label") or option.get("value"), option.get("description"), option.get("preview")) for option in question.get("options") or []]
+    return "\n".join(["[asks the user]", *lines])
 
 
 def fold(lines):
     s = Session()
-    tools, streamed, agents = {}, {}, {}
+    tools, streamed, agents, pending, plan_id = {}, {}, {}, {}, None
     for line in lines:
         if not line.strip():
             continue
@@ -65,7 +72,7 @@ def fold(lines):
         if event == "SessionCleared":
             # The agent no longer knows what came before, so neither should the answer.
             s = Session(model=s.model, agent=s.agent, clears=s.clears + 1)
-            tools, streamed, agents = {}, {}, {}
+            tools, streamed, agents, pending, plan_id = {}, {}, {}, {}, None
             continue
         if event == "ConversationCompacted":
             s.compacted = True
@@ -89,6 +96,8 @@ def fold(lines):
                         else "\n[AoE couldn't confirm that the agent got this message.]"
             continue
         if kind == "AgentSwitched":
+            for turn in s.turns:
+                turn.items = [item for item in turn.items if item[0] != "plan"]
             s.agent = "claude" if body.get("to") == "claude-code" else body.get("to") or ""
             s.native_whole = False
             continue
@@ -113,18 +122,22 @@ def fold(lines):
             s.summaries[body.get("compaction_id")] = body.get("text")  # the same one can come again, corrected or emptied
             s.summary = next(filter(None, reversed(s.summaries.values())), "")
             continue
+        if kind == "PlanRemoved" and body.get("plan_id") != plan_id:
+            continue
         if kind in ("PlanUpdated", "TodoListUpdated", "PlanRemoved"):  # only the newest is worth keeping
+            plan_id = (body.get("plan") or {}).get("plan_id")
             steps = [f"- [{step['status']}] {step['title']}" for step in (body.get("plan") or {}).get("steps") or []]
             steps += [f"- [{'Done' if todo.get('completed') else 'Pending'}] {todo['text']}" for todo in body.get("todos") or []]
             for turn in s.turns:
                 turn.items = [item for item in turn.items if item[0] != "plan"]
             if steps and s.turns:
                 s.turns[-1].items.append(["plan", "\n".join(steps), None])
+                s.work.append({"plan": steps})
             continue
         if kind == "BackgroundAgentLaunched":
             agents[body.get("agent_id")] = {"title": f"Background agent: {body.get('description') or body.get('agent_id')}", "args": ""}
             continue
-        if kind not in ("ElicitationRequested", "ApprovalRequested", "BackgroundAgentCompleted", "PromptRuntimeError", "AgentStartupError", "PromptRejected", "AgentMessageChunk", "ElicitationResolved", "ToolCallStarted", "ToolCallUpdated", "ToolCallContent",
+        if kind not in ("ElicitationRequested", "ApprovalRequested", "ApprovalResolved", "BackgroundAgentCompleted", "PromptRuntimeError", "AgentStartupError", "PromptRejected", "AgentMessageChunk", "ElicitationResolved", "ToolCallStarted", "ToolCallUpdated", "ToolCallContent",
                         "ToolCallCompleted"):
             continue
         if not s.turns:
@@ -141,9 +154,22 @@ def fold(lines):
         elif kind == "ElicitationRequested":
             asked = body.get("elicitation") or {}
             items.append(["agent", question_text(asked), asked.get("nonce")])
-        elif kind == "ApprovalRequested":
-            if plan := (body.get("approval") or {}).get("plan"):
-                items.append(["agent", f"[asks the user to approve this plan]\n{plan}", body["approval"].get("nonce")])
+            s.work.append({"question": items[-1][1]})
+            pending[asked.get("nonce")] = items[-1]
+        elif kind == "ApprovalRequested":  # an ordinary one is only a tool call that hasn't run yet
+            asked = body.get("approval") or {}
+            if asked.get("plan"):
+                items.append(["agent", f"[asks the user to approve this plan]\n{asked['plan']}", asked.get("nonce")])
+                pending[asked.get("nonce")] = items[-1]
+            elif asked.get("choice"):
+                options = [option_text(option.get("name"), option.get("preview")) for option in asked.get("options") or []]
+                items.append(["agent", "\n".join(["[asks the user to pick one]", *options]), asked.get("nonce")])
+                pending[asked.get("nonce")] = items[-1]
+        elif kind == "ApprovalResolved":
+            if item := pending.pop(body.get("nonce"), None):
+                decision = body.get("decision")
+                item[1] += "\n[not answered]" if decision == "Cancelled" else "\n[the user picked one; AoE doesn't record which]" if "pick one" in item[1][:30] \
+                    else "\n[the user said no]" if decision == "Deny" else "\n[the user said yes]"
         elif kind == "BackgroundAgentCompleted":
             agent = agents.setdefault(body.get("agent_id"), {"title": "Background agent", "args": ""})
             if "state" not in agent:  # it can be reported twice
@@ -153,6 +179,9 @@ def fold(lines):
         elif kind == "ElicitationResolved":
             if answers := body.get("answers"):
                 items.append(["user", "\n".join(f"{a['question']}: {a['answer']}" for a in answers), None])
+            elif item := pending.get(body.get("nonce")):
+                item[1] += "\n[not answered]" if body.get("outcome") != "Accepted" else "\n[the user accepted]"
+            pending.pop(body.get("nonce"), None)
         elif kind == "ToolCallStarted":
             call = body["tool_call"]
             tool = {"title": call.get("name") or "Tool", "args": call.get("args_preview") or "", "state": "running",
