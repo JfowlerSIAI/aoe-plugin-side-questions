@@ -66,7 +66,8 @@ class Host:
 class Plugin:
     def __init__(self, host):
         self.host, self.lock, self.saving = host, threading.RLock(), threading.Lock()
-        self.rows, self.exchanges, self.running = {}, {}, {}
+        self.rows, self.exchanges, self.running, self.drafts = {}, {}, {}, {}
+        self.shown = set()  # sessions that have the button
         self.recent = []
 
     # Sessions
@@ -78,17 +79,30 @@ class Plugin:
     def refresh_sessions(self):
         rows = {r["id"]: r for r in self.host.call("sessions.list", {"exclude": SKIP}).get("sessions", [])}
         with self.lock:
-            new, self.rows = [i for i in rows if i not in self.rows], rows
+            self.rows = rows
+            new, gone = rows.keys() - self.shown, self.shown - rows.keys()
+            self.shown = set(rows)
+        for sid in gone:  # AoE limits how much one plugin can show
+            for slot, id in (("composer-action", "ask"), ("composer-status", "status"), ("pane", "side")):
+                self.guard(self.set_ui, slot, id, sid, None)
         for sid in new:
-            if sid in self.recent:
-                saved = self.host.call("plugin.storage.get", {"key": f"s:{sid}"}).get("value") or []
-                for e in saved:
-                    if e["state"] == "running":
-                        e.update(state="failed", answer="AoE or the plugin restarted before this was answered.")
+            try:
+                self.show(sid)
+            except Exception as error:
+                print(f"side questions: {error!r}", file=sys.stderr, flush=True)
                 with self.lock:
-                    self.exchanges.setdefault(sid, saved)
-            self.push_button(sid)
-            self.push_pane(sid)
+                    self.shown.discard(sid)  # tried again next time
+
+    def show(self, sid):
+        if sid in self.recent and sid not in self.exchanges:
+            saved = self.host.call("plugin.storage.get", {"key": f"s:{sid}"}).get("value") or []
+            for e in saved:
+                if e["state"] == "running":
+                    e.update(state="failed", answer="AoE or the plugin restarted before this was answered.")
+            with self.lock:
+                self.exchanges.setdefault(sid, saved)
+        self.push_button(sid)
+        self.push_pane(sid)
 
     def save(self, sid):
         with self.saving:
@@ -122,10 +136,12 @@ class Plugin:
         self.set_ui("composer-action", "ask", sid, {**payload, "draft_operation": draft} if draft else payload)
 
     def edit_draft(self, sid, kind, text):
-        self.push_button(sid, {"kind": kind, "id": str(uuid.uuid4()), "text": text})
-        # The dashboard polls about twice a second. Take the edit back before a reload can replay it.
-        time.sleep(1.8)
-        self.push_button(sid)
+        edit = self.drafts[sid] = str(uuid.uuid4())
+        self.push_button(sid, {"kind": kind, "id": edit, "text": text})
+        # The dashboard polls twice a second after a click, slower on a phone. Take the edit back before a reload can replay it.
+        time.sleep(4)
+        if self.drafts.get(sid) == edit:  # a newer edit takes itself back
+            self.push_button(sid)
 
     def push_pane(self, sid):
         self.set_ui("pane", "side", sid, {"title": "Side questions", "icon": "message-circle-question",
@@ -180,10 +196,12 @@ class Plugin:
         e = {"id": uuid.uuid4().hex, "who": f"@{name}" if name else "This session's model", "question": question,
              "answer": "", "saw": "", "seconds": 0, "state": "running"}
         with self.lock:
-            earlier = [x for x in self.exchanges.get(sid, []) if x["state"] == "done"][-FOLLOW_UPS:]
-            self.exchanges[sid] = [*self.exchanges.get(sid, []), e][-KEEP:]
-        self.push_pane(sid)
-        self.push_status(sid, "Answering aside...")
+            before = self.exchanges.get(sid, [])
+            earlier = [x for x in before if x["state"] == "done"][-FOLLOW_UPS:]
+            extra = [x["id"] for x in before if x["state"] != "running"][:max(len(before) + 1 - KEEP, 0)]
+            self.exchanges[sid] = [*(x for x in before if x["id"] not in extra), e]
+        self.guard(self.push_pane, sid)
+        self.guard(self.push_status, sid, "Answering aside...")
         self.guard(self.save, sid)  # before the message box is cleared, so a restart can't lose the question
         threading.Thread(target=self.edit_draft, args=(sid, "set-text", ""), daemon=True).start()
         self.answer(sid, name, e, earlier)
@@ -191,16 +209,18 @@ class Plugin:
     def answer(self, sid, name, e, earlier):
         began = time.monotonic()
         try:
-            self.refresh_sessions()  # its folders may have changed since
+            session = ask.history(sid)
+            self.refresh_sessions()  # after the history, so Gemini's folder check sees where the session is now
             row = self.rows[sid]
             settings = self.settings()
-            session = ask.history(sid)
-            earlier = [x for x in earlier if x.get("clears", 0) == session.clears]  # none from before a /clear
+            # None from before a /clear, or from a history AoE has since replaced.
+            earlier = [x for x in earlier if x.get("clears", 0) == session.clears
+                       and session.span[0] <= x.get("seq", session.span[1]) <= session.span[1]]
             answerer = ask.resolve(name, session.agent or row["tool"], session.model, settings)
             argv, prompt, saw = ask.build(answerer, session, row, e["question"], earlier, settings)
             with self.lock:
-                e.update(who=answerer.label, saw=saw, clears=session.clears)
-            self.push_pane(sid)
+                e.update(who=answerer.label, saw=saw, clears=session.clears, seq=session.span[1])
+            self.guard(self.push_pane, sid)
 
             def started(process):
                 self.running[e["id"]] = process
@@ -208,6 +228,7 @@ class Plugin:
                     ask.stop(process)
 
             answer, state = ask.run(answerer, argv, prompt, row["project_path"], settings["timeout_secs"], started), "done"
+            e["who"] = answerer.label  # Claude's says which model it really was
         except ask.AskError as error:
             answer, state = str(error), "failed"
         except Exception as error:  # The pane must never be left saying "Answering".
@@ -218,10 +239,10 @@ class Plugin:
         with self.lock:
             if e["state"] == "running":  # "Stop" already settled it otherwise
                 e.update(answer=answer, state=state, seconds=round(time.monotonic() - began))
-        self.push_status(sid, "Aside answered" if e["state"] == "done" else "Aside failed",
-                         "success" if e["state"] == "done" else "warn")
+        self.guard(self.save, sid)
+        self.guard(self.push_status, sid, "Aside answered" if e["state"] == "done" else "Aside failed",
+                   "success" if e["state"] == "done" else "warn")
         self.push_pane(sid)
-        self.save(sid)
 
     def settings(self):
         values = {k: self.host.call("config.get", {"key": k}).get("value") for k in DEFAULTS}

@@ -146,10 +146,42 @@ class Transcript(unittest.TestCase):
                 ask.history("s1")
 
 
+    def test_a_message_just_over_the_limit_is_barely_cut_and_short_tool_output_is_not_cut_at_all(self):
+        s = transcript.fold([prompt("x" * 99_740), *tool("t", "y" * 1_000)])
+        text, saw = transcript.handoff(s, 100_000)
+        self.assertGreater(len(text), 99_000)
+        self.assertLessEqual(len(text), 100_000)
+        text, saw = transcript.handoff(transcript.fold([prompt("goal"), *tool("t", "y" * 40_000)]), 100_000)
+        self.assertIn("y" * 40_000, text)
+        self.assertEqual(saw, "the only turn")
+        text, saw = transcript.handoff(transcript.fold([prompt("goal"), *tool("t", "y" * 140_000)]), 100_000)
+        self.assertEqual(saw, "the only turn, long tool output shortened")
+
+    def test_a_resent_message_counts_once_and_an_undelivered_one_says_so(self):
+        def sent(seq, id="p1"):
+            return json.dumps({"seq": seq, "event": {"UserPromptSent": {"text": "DO IT", "prompt_id": id}}})
+        failed = lambda attempt: frame("PromptHandoffFailed", row_id="p1", failure={"outcome": "refused", "reason": "gone", "attempt": attempt})
+        text, saw = transcript.handoff(transcript.fold([sent(4), failed(4), sent(9), failed(4)]), 100_000)
+        self.assertEqual((text.count("DO IT"), saw, "couldn't deliver" in text), (1, "the only turn", False))
+        self.assertIn("couldn't deliver", transcript.handoff(transcript.fold([sent(4), failed(4)]), 100_000)[0])
+
+    def test_tool_results_and_arguments_are_not_lost(self):
+        done = lambda id, out: frame("ToolCallCompleted", tool_call_id=id, is_error=False, content=out)
+        text, _ = transcript.handoff(transcript.fold([
+            prompt("goal"), done("orphan", "LATE RESULT"),
+            frame("ToolCallStarted", tool_call={"id": "a", "name": "ls", "args_preview": '{"command":"ls -lah /src"}'}), done("a", "FIRST"), done("a", "SECOND"),
+            frame("ToolCallStarted", tool_call={"id": "b", "name": "make test", "args_preview": '{"command":"make test"}'})]), 100_000)
+        for part in ("LATE RESULT", "ls -lah /src", "FIRST", "SECOND"):
+            self.assertIn(part, text)
+        self.assertEqual(text.count("make test"), 1)
+
+
 class Asking(unittest.TestCase):
     CODEX = staticmethod(lambda: ["gpt-6.3-astra", "gpt-6.2-astra", "gpt-6.2-sol"])
-    GEMINI = staticmethod(lambda: {"neon": {"high": "gemini-4-neon-high", "medium": "gemini-4-neon-medium"}})
-    SETTINGS = {"context_chars": 300_000, "effort": "medium", "custom": ["Mine = my-model --fast", "neon = sneaky"], "gemini_blocked_folders": []}
+    GEMINI = staticmethod(lambda: ["gemini-4-neon-high", "gemini-4-neon-medium", "gemini-3.10-flash-low", "gemini-3.10-flash-high",
+                                   "gemini-3.8-flash-medium", "gemini-pro-orchestrator"])
+    SETTINGS = {"context_chars": 300_000, "effort": "medium", "custom": ["Mine = my-model --fast", "@qwen:7b=ollama run qwen:7b"],
+                "gemini_blocked_folders": []}
 
     @staticmethod
     def row(cwd="/w", tool="codex", **more):
@@ -167,13 +199,25 @@ class Asking(unittest.TestCase):
         cases = [("astra", "claude", "fable", "codex", "gpt-6.3-astra"), ("opus", "codex", "gpt-6.2-sol", "claude", "opus"),
                  ("", "claude", "fable", "claude", "fable"), ("", "claude", "default", "claude", ""),
                  ("", "codex", "gpt-6.2-sol", "codex", "gpt-6.2-sol"), ("neon", "codex", "gpt-6.2-sol", "gemini", "gemini-4-neon-medium"),
-                 ("", "gemini", "gemini-4-neon-high", "gemini", "gemini-4-neon-high"), ("", "gemini", "", "gemini", "gemini-4-neon-medium"),
-                 ("gemini-4-neon-high", "claude", "fable", "gemini", "gemini-4-neon-high"), ("mine", "opencode", "", "custom", "my-model --fast")]
+                 ("", "gemini", "gemini-4-neon-high", "gemini", "gemini-4-neon-medium"), ("", "gemini", "", "gemini", "gemini-4-neon-medium"),
+                 ("gemini-4-neon-high", "claude", "fable", "gemini", "gemini-4-neon-high"), ("mine", "opencode", "", "custom", "my-model --fast"),
+                 ("flash", "claude", "fable", "gemini", "gemini-3.10-flash-low"), ("gemini-3.8-flash", "claude", "fable", "gemini", "gemini-3.8-flash-medium"),
+                 ("gemini-pro-orchestrator", "claude", "fable", "gemini", "gemini-pro-orchestrator"),
+                 (ask.parse("@Qwen:7b why?")[0], "claude", "opus", "custom", "ollama run qwen:7b")]
         for name, session_tool, session_model, tool_name, model in cases:
             got = self.resolve(name, session_tool, session_model)
             self.assertEqual((got.tool, got.model), (tool_name, model), name)
         with self.assertRaisesRegex(ask.AskError, "@astra.*@neon.*@mine"):
             self.resolve("nobody", "claude", "fable")
+        for wrong in ("my/model = x", "just words", "name ="):
+            with self.assertRaisesRegex(ask.AskError, "Other models"):
+                ask.resolve("", "claude", "opus", {**self.SETTINGS, "custom": [wrong]}, self.CODEX, self.GEMINI)
+        mine = {**self.SETTINGS, "custom": ["neon = my-neon"]}
+        for listed in (self.GEMINI, lambda: []):  # the same whether or not agy could be asked
+            self.assertEqual(ask.resolve("neon", "claude", "opus", mine, self.CODEX, listed).model, "my-neon")
+        listing = subprocess.CompletedProcess([], 0, json.dumps({"models": [{"slug": "deepseek-v4-flash"}, {"slug": "gpt-6.3-astra"}]}), "")
+        with mock.patch("subprocess.run", return_value=listing):
+            self.assertEqual(ask.codex_models(), ["gpt-6.3-astra"])
         for session_tool, model in (("codex", "mystery"), ("codex", "opus"), ("gemini", "gemini-2-old"), ("opencode", "x")):
             with self.assertRaisesRegex(ask.AskError, "Start with a name"):
                 self.resolve("", session_tool, model)
@@ -202,21 +246,49 @@ class Asking(unittest.TestCase):
         argv, text, saw = build(ask.Answerer("codex", "gpt-6.3-astra", "Astra"), "claude")
         self.assertEqual(argv[argv.index("--sandbox") + 1], "read-only")
         self.assertIn("--ignore-user-config", argv)
+        self.assertIn("--ignore-rules", argv)  # or the user's "always allow" commands would run outside the sandbox
         self.assertIn("goal", text)
         argv, text, saw = build(ask.Answerer("claude", "opus", "Opus"), "claude")
         self.assertEqual(argv[argv.index("--tools") + 1], "Read,Grep,Glob")
         self.assertIn("--strict-mcp-config", argv)
         self.assertEqual(argv[argv.index("--effort") + 1], "medium")
+        self.assertEqual(json.loads(argv[argv.index("--settings") + 1])["env"], {"CLAUDE_CODE_EFFORT_LEVEL": "medium"})
         self.assertIn("--fork-session", argv)
         self.assertEqual((saw, "goal" in text), ("everything the session itself sees", False))
         s.compacted = True
         self.assertIn("goal", build(ask.Answerer("claude", "opus", "Opus"), "claude")[1])
         s.native_whole = False  # Claude lost its own conversation and AoE started it another
         self.assertNotIn("--resume", build(ask.Answerer("claude", "opus", "Opus"), "claude")[0])
+        for ids, whole in ((["a", "a"], True), (["a", "b"], False)):  # restarted, and given a new conversation
+            restarted = transcript.fold([frame("AcpSessionAssigned", acp_session_id=ids[0]), prompt("goal"),
+                                         frame("AcpSessionAssigned", acp_session_id=ids[1]), prompt("next")])
+            self.assertEqual(restarted.native_whole, whole)
         s.native_whole = True
         argv, text, _ = build(ask.Answerer("claude", "opus", "Opus"), "codex")
         self.assertNotIn("--resume", argv)
         self.assertIn("goal", text)
+
+    def test_claude_answers_are_labelled_with_the_model_that_gave_them(self):
+        who = ask.Answerer("claude", "opus", "Opus")
+        out = {"result": "Yes.", "is_error": False, "modelUsage": {"claude-haiku-5-5": {"outputTokens": 3}, "claude-sonnet-5-6": {"outputTokens": 40}}}
+        self.assertEqual((ask.claude_answer(json.dumps(out), who), who.label), ("Yes.", "claude-sonnet-5-6"))
+        with self.assertRaisesRegex(ask.AskError, "usage limit"):
+            ask.claude_answer(json.dumps({"result": "usage limit reached", "is_error": True}), who)
+        self.assertEqual(ask.claude_answer("not JSON", who), "")
+
+    def test_a_session_that_used_a_private_folder_is_kept_from_gemini(self):
+        home = Path.home()
+        private = [home / "secret", Path("/w/app/private")]
+        used = lambda **call: ask.touched(transcript.fold([prompt("goal"), frame("ToolCallStarted", tool_call={"id": "a", "name": "Read", **call})]), "/w/app", private)
+        for args in (f'{{"file_path": "{home}/secret/a.txt"}}', "cat ~/secret/a.txt", "ls $HOME/secret", 'ls "${HOME}/secret"', "cat private/a.txt",
+                     "cat ./private/a.txt", "/w/app/private", f"ls {os.path.relpath(home / 'secret', '/w/app')}"):
+            self.assertTrue(used(args_preview=args), args)
+        self.assertTrue(used(diffs=[{"path": "/w/app/private/x.py", "new_text": "x"}]))
+        for args in (f"cat {home}/secret-santa.txt", "~/secrets/a", "~/secret.txt", "a private word", "/other/private/a", "src/private/a", "ls ~"):
+            self.assertFalse(used(args_preview=args), args)
+        s = transcript.fold([prompt("goal"), *tool("t", "grep: ~/secret/a.txt: SECRET")])
+        with mock.patch("ask.keep_from_gemini", return_value=private), self.assertRaisesRegex(ask.AskError, "has used"):
+            ask.build(ask.Answerer("gemini", "g", "G"), s, self.row("/w/app"), "q?", [], self.SETTINGS)
 
     @unittest.skipUnless(shutil.which("bwrap"), "needs bubblewrap")
     def test_gemini_is_boxed_kept_under_its_message_limit_and_out_of_blocked_folders(self):
@@ -244,6 +316,11 @@ class Asking(unittest.TestCase):
             git(private, "worktree", "add", "-q", f"{top}/private-worktrees/topic")
             git(private, "worktree", "add", "-q", f"{private}/.wt/inner")
             git(private, "worktree", "add", "-q", f"{top}/folder/clone")
+            deep = f"{top}/deep/a/b/c/repo"
+            subprocess.run(["git", "init", "-q", deep], check=True)
+            git(deep, "commit", "-q", "--allow-empty", "-m", "a")
+            git(deep, "worktree", "add", "-q", f"{top}/deep-worktree")
+            self.assertIn(f"{top}/deep-worktree", map(str, ask.keep_from_gemini(self.row(other), [f"{top}/deep"])))
             for row in (self.row(f"{top}/private-worktrees/topic"), self.row(f"{private}/.wt/inner"),
                         self.row(f"{top}/gone", worktree={"main_repo_path": private}),
                         self.row(f"{top}/ws", workspace_repos=[{"source_path": private, "worktree_path": f"{top}/ws/private"}])):
@@ -411,6 +488,46 @@ class Worker(unittest.TestCase):
             self.assertEqual((kept[0]["question"], kept[1]["answer"][:10_000]), ("OLD", text[:10_000]))
             self.assertLess(worker.size(kept), 65_536)
             self.assertLess(worker.size(plugin.render("s1")), 65_536)
+
+    def test_one_bad_reply_from_aoe_does_not_strand_a_question_or_a_session(self):
+        rows, broken = [{"id": "s1", "tool": "codex", "project_path": "/w"}, {"id": "s2", "tool": "codex", "project_path": "/w"}], {"s1"}
+
+        def call(method, params):
+            if method == "ui.state.set" and params["session_id"] in broken:
+                raise RuntimeError("too many entries")
+            return {"sessions": rows} if method == "sessions.list" else {}
+        host = mock.Mock(call=mock.Mock(side_effect=call))
+        plugin = worker.Plugin(host)
+        has_button = lambda: {c.args[1]["session_id"] for c in host.call.call_args_list if c.args[0] == "ui.state.set"} - broken
+        with mock.patch("sys.stderr"):
+            plugin.refresh_sessions()
+            self.assertEqual((has_button(), plugin.shown), ({"s2"}, {"s2"}))
+            with mock.patch("ask.history", side_effect=ask.AskError("NO HISTORY")), self.assertRaises(RuntimeError):
+                plugin.ask("s1", {"composer": {"text": "why?"}})  # only the last update of the pane may fail loudly
+        self.assertEqual((plugin.exchanges["s1"][0]["state"], plugin.exchanges["s1"][0]["answer"]), ("failed", "NO HISTORY"))
+        broken.clear()
+        plugin.refresh_sessions()
+        self.assertEqual(plugin.shown, {"s1", "s2"})
+        rows.pop()
+        plugin.refresh_sessions()
+        self.assertEqual({c.args[1]["slot"] for c in host.call.call_args_list if c.args[0] == "ui.state.remove" and c.args[1]["session_id"] == "s2"},
+                         {"composer-action", "composer-status", "pane"})
+
+    def test_a_running_question_outlasts_many_newer_ones_and_a_replaced_history_drops_the_old_ones(self):
+        plugin = worker.Plugin(mock.Mock(call=mock.Mock(return_value={"sessions": [{"id": "s1", "tool": "codex", "project_path": "/w"}]})))
+        old = [{"id": str(n), "question": f"q{n}", "answer": "a", "state": "running" if n == 0 else "done", "seq": 50, "clears": 0, "who": "w", "saw": "", "seconds": 1}
+               for n in range(worker.KEEP)]
+        for last, count in ((60, worker.FOLLOW_UPS), (3, 0)):
+            plugin.exchanges["s1"] = list(old)
+            history = transcript.fold([json.dumps({"seq": n, "event": {"UserPromptSent": {"text": "goal"}}}) for n in (1, last)])
+            with mock.patch("ask.history", return_value=history), mock.patch("ask.run", return_value="yes"), \
+                    mock.patch("ask.codex_models", return_value=["gpt-6.3-astra"]), mock.patch("time.sleep"), \
+                    mock.patch.object(plugin, "settings", return_value=dict(worker.DEFAULTS)), \
+                    mock.patch("ask.build", return_value=([], "", "")) as build:
+                plugin.ask("s1", {"composer": {"text": "@gpt-6.3-astra new?"}})
+            self.assertEqual(len(build.call_args.args[4]), count)
+            self.assertEqual([e["id"] for e in plugin.exchanges["s1"]][:2], ["0", "2"])
+            self.assertEqual(len(plugin.exchanges["s1"]), worker.KEEP)
 
     def test_a_running_question_can_be_stopped(self):
         self.ask("@astra SLOW question")

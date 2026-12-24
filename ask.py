@@ -21,6 +21,7 @@ GEMINI_RULES = {"permissions": {"allow": [], "deny": ["command(*)", "write_file(
 GEMINI_NOTE = " You can't run commands or use the web here. Read files with your file tools."
 # agy 1.6.4 drops everything past 192,000 characters of a message, without saying so.
 GEMINI_PROMPT_BYTES = 188_000
+NAME = r"[\w.\-:]{0,60}\w"
 
 RULES = """You are answering a side question from the user about a coding agent's session. You are a separate \
 instance beside it: the session carries on without seeing this question or your answer. Do not continue its work \
@@ -42,39 +43,63 @@ class Answerer:
 def parse(text):
     """`/btw @astra why?` -> ("astra", "why?"). Both prefixes are optional."""
     text = re.sub(r"^\s*/btw\b", "", text).strip()
-    match = re.match(r"@([\w.\-]{0,60}\w)[,:;.!?]*(?=\s|$)\s*(.*)", text, re.DOTALL)
+    match = re.match(rf"@({NAME})[,:;.!?]*(?=\s|$)\s*(.*)", text, re.DOTALL)
     return (match[1].lower(), match[2].strip()) if match else ("", text)
 
 
 def codex_models():
     try:
         out = subprocess.run(["codex", "debug", "models"], capture_output=True, text=True, timeout=20, env=child_env())
-        return [m["slug"] for m in json.loads(out.stdout)["models"]]
+        # Codex can also list other companies' models from the user's config, which an answer doesn't load.
+        return [m["slug"] for m in json.loads(out.stdout)["models"] if m["slug"].startswith("gpt-")]
     except (OSError, ValueError, KeyError, TypeError, subprocess.TimeoutExpired):
         return []
 
 
 def gemini_models():
-    """`{"neon": {"high": "gemini-4-neon-high", ...}, ...}`, in the order agy lists them."""
     try:
         out = subprocess.run(["agy", "models"], capture_output=True, text=True, timeout=30, env=child_env()).stdout
     except (OSError, subprocess.TimeoutExpired):
-        return {}
-    families = {}
-    for slug in re.findall(r"^gemini-\S+", out, re.MULTILINE):
-        *_, family, level = slug.split("-")
+        return []
+    return re.findall(r"^gemini-\S+", out, re.MULTILINE)
+
+
+def newest(slugs):
+    """`["gemini-4-neon-high", "gemini-3-neon-high"]` -> `{"neon": "gemini-4-neon"}`"""
+    found = {}
+    for base, _, level in (slug.rpartition("-") for slug in slugs):
         if level in LEVELS:
-            families.setdefault(family, {})[level] = slug
-    return families
+            *version, family = base.split("-")[1:]
+            version = [int(n) for n in re.findall(r"\d+", " ".join(version))]
+            found[family] = max(found.get(family, ([], "")), (version, base))
+    return {family: base for family, (_, base) in found.items()}
+
+
+def at_effort(base, slugs, effort):
+    """The model at the wanted level, or the nearest it has. None if agy doesn't list it."""
+    has = [level for level in LEVELS if f"{base}-{level}" in slugs]
+    level = min(has, key=lambda level: abs(LEVELS.index(level) - LEVELS.index(effort)), default=None)
+    return level and f"{base}-{level}"
 
 
 def custom_commands(lines):
     """`["qwen = my-qwen --fast"]` -> `{"qwen": "my-qwen --fast"}`"""
-    pairs = (line.split("=", 1) for line in lines if "=" in line)
-    return {name.strip().lstrip("@").lower(): command.strip() for name, command in pairs}
+    commands = {}
+    for line in filter(None, map(str.strip, lines)):
+        name, _, command = (part.strip() for part in line.partition("="))
+        name = name.removeprefix("@").lower()
+        if not command or not re.fullmatch(NAME, name):
+            # Skipping it would send a question meant for this model to the session's own.
+            raise AskError(f"Not sent: `{line}`, under Other models in the plugin's settings, isn't `name = command`. "
+                           "A name can have letters, digits, `.`, `-`, `_` and `:`.")
+        commands[name] = command
+    return commands
 
 
 def resolve(name, session_tool, session_model, settings, codex=codex_models, gemini=gemini_models):
+    custom = custom_commands(settings["custom"])
+    if name in custom:  # first, so a name means the same thing when Codex or Gemini can't be listed
+        return Answerer("custom", custom[name], name)
     if not name:
         model = "" if session_model == "default" else session_model
         if session_tool == "claude":
@@ -82,7 +107,9 @@ def resolve(name, session_tool, session_model, settings, codex=codex_models, gem
         own = None
         if session_tool in ("codex", "gemini"):
             try:
-                own = resolve(model or session_tool, session_tool, "", {**settings, "custom": []}, codex, gemini)
+                level = model.rpartition("-")[2] if session_tool == "gemini" else ""  # the effort setting decides it
+                own = resolve(model.removesuffix(f"-{level}") if level in LEVELS else model or session_tool,
+                              session_tool, "", {**settings, "custom": []}, codex, gemini)
             except AskError:
                 pass
         if not own or own.tool != session_tool:
@@ -100,19 +127,11 @@ def resolve(name, session_tool, session_model, settings, codex=codex_models, gem
     slug = name if name in slugs else next((s for s in slugs if name in s.split("-")), None)
     if slug:
         return Answerer("codex", slug, slug)
-    families = gemini()
-    if name == "gemini" and families:
-        name = next(iter(families))
-    if name in families:
-        levels = families[name]
-        slug = levels.get(settings["effort"]) or list(levels.values())[0]
+    listed = gemini()
+    families = newest(listed)
+    base = next(iter(families.values()), "") if name == "gemini" else families.get(name, name)
+    if slug := name if name in listed else at_effort(base, listed, settings["effort"]):
         return Answerer("gemini", slug, slug)
-    if any(name in levels.values() for levels in families.values()):
-        return Answerer("gemini", name, name)
-    # Last, so a command can't take over a built-in name and slip past Gemini's limits.
-    custom = custom_commands(settings["custom"])
-    if name in custom:
-        return Answerer("custom", custom[name], name)
     short = sorted({s.split("-")[-1] for s in slugs if s.startswith("gpt-")})
     names = ", ".join(f"`@{n}`" for n in (*CLAUDE_NAMES, *short, *families, *custom))
     raise AskError(f"I don't know `@{name}`. You can ask {names}.")
@@ -136,6 +155,20 @@ def twins(path):
     return {path} | {Path(line[9:]).resolve() / inside for line in trees.stdout.split("\n") if line.startswith("worktree ")}
 
 
+def touched(session, cwd, private):
+    """The first private folder a tool call in this session names, however it is written."""
+    seen = "\n".join(json.dumps(item[1], ensure_ascii=False) for turn in session.turns for item in turn.items if item[0] == "tool")
+    for folder in private:
+        names = [re.escape(str(folder))]
+        if folder.is_relative_to(Path.home()):
+            names.append(r"(?:~|\$HOME|\$\{HOME\})/" + re.escape(str(folder.relative_to(Path.home()))))
+        near = os.path.relpath(folder, os.path.realpath(cwd))
+        names.append(r"(?<![\w./~-])(?:\./)?" + re.escape(near) + ("" if "/" in near else "(?=/)"))  # `private` alone is just a word
+        if re.search(rf"(?:{'|'.join(names)})(?![\w-]|\.\w)", seen):
+            return folder
+    return None
+
+
 def keep_from_gemini(row, folders):
     """Refuse a session in one of the user's private folders. Return every folder to hide from the others."""
     private = set()
@@ -145,8 +178,10 @@ def keep_from_gemini(row, folders):
             raise AskError(f"Not sent: `{folder}`, in the folders you keep from Gemini, "
                            f"{'does not exist' if path.is_absolute() else 'is not a full path'}. Fix or remove it in the plugin's settings.")
         private |= twins(path)
-        for inner in (*path.glob("*/.git"), *path.glob("*/*/.git")):  # a folder of repositories
-            private |= twins(inner.parent)
+        for inside, folders_in, files_in in os.walk(path):
+            if ".git" in folders_in or ".git" in files_in:  # a repository, whose other checkouts can be anywhere
+                private |= twins(inside)
+            folders_in[:] = [name for name in folders_in if name not in (".git", "node_modules")]
     if not private:
         return []
     places = [row["project_path"], (row.get("worktree") or {}).get("main_repo_path")]
@@ -180,8 +215,9 @@ def box(cwd, *hidden):
 
 
 def child_env():
-    # Without this a child could report its status as the session's, or refuse to start inside another Claude.
-    return {k: v for k, v in os.environ.items() if not k.startswith("AOE_") and k not in ("CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT")}
+    # Without this a child could report its status as the session's, refuse to start inside another Claude, or ignore the effort setting.
+    return {k: v for k, v in os.environ.items() if not k.startswith("AOE_") and k not in (
+        "CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "CLAUDE_CODE_EFFORT_LEVEL")}
 
 
 def history(session_id):
@@ -209,6 +245,8 @@ def build(answerer, session, row, question, earlier, settings):
     cwd = row["project_path"]
     if answerer.tool == "gemini":
         private = keep_from_gemini(row, settings["gemini_blocked_folders"])
+        if folder := touched(session, cwd, private):
+            raise AskError(f"Not sent: this session has used `{folder}`, which your settings keep from Gemini, so its transcript may quote it.")
     resume = (answerer.tool == "claude" and (session.agent or row["tool"]) == "claude" and session.native_whole
               and native_saved(session.native_id))
     if resume:
@@ -235,8 +273,10 @@ def build(answerer, session, row, question, earlier, settings):
     if earlier:
         saw += f" + {len(earlier)} earlier side question{'s' if len(earlier) > 1 else ''}"
     if answerer.tool == "claude":
+        # The variable outranks the flag, and the user's own settings can set it.
+        own = {"disableAllHooks": True, "env": {"CLAUDE_CODE_EFFORT_LEVEL": settings["effort"]}}
         argv = ["claude", "-p", "--no-session-persistence", "--tools", CLAUDE_TOOLS, "--strict-mcp-config",
-                "--settings", '{"disableAllHooks":true}', "--effort", settings["effort"]]
+                "--settings", json.dumps(own), "--effort", settings["effort"], "--output-format", "json"]
         if resume:
             argv += ["--resume", session.native_id, "--fork-session"]
         if answerer.model:
@@ -254,13 +294,27 @@ def build(answerer, session, row, question, earlier, settings):
     elif answerer.tool == "custom":
         argv = [*box(cwd), *shlex.split(answerer.model)]
     else:
-        # Ignoring the user's config keeps their MCP servers out: the sandbox doesn't cover those.
-        argv = ["codex", "exec", "--ephemeral", "--ignore-user-config", "--sandbox", "read-only", "--skip-git-repo-check",
+        # The sandbox doesn't cover the user's MCP servers, or commands their saved rules always allow.
+        argv = ["codex", "exec", "--ephemeral", "--ignore-user-config", "--ignore-rules", "--sandbox", "read-only", "--skip-git-repo-check",
                 "-c", f"model_reasoning_effort={settings['effort']}", "-C", cwd]
         if answerer.model:
             argv += ["-m", answerer.model]
         argv.append("-")
     return argv, prompt, saw
+
+
+def claude_answer(stdout, answerer):
+    try:
+        result = json.loads(stdout)
+        used = result.get("modelUsage") or {}
+        text = result.get("result") or ""
+    except (ValueError, AttributeError):
+        return ""
+    if result.get("is_error"):
+        raise AskError(f"Claude didn't answer: {text or result.get('subtype')}")
+    if used:  # Claude Code can fall back to another model, so name the one that answered
+        answerer.label = max(used, key=lambda model: used[model].get("outputTokens") or 0)
+    return text
 
 
 def gemini_answer(stdout):
@@ -286,7 +340,8 @@ def run(answerer, argv, prompt, cwd, timeout, started=lambda process: None):
     except subprocess.TimeoutExpired:
         stop(process)
         raise AskError(f"No answer after {timeout} seconds, so I stopped it.") from None
-    answer = gemini_answer(stdout) if answerer.tool == "gemini" else stdout
+    answer = (gemini_answer(stdout) if answerer.tool == "gemini" else
+              claude_answer(stdout, answerer) if answerer.tool == "claude" else stdout)
     if process.returncode or not answer.strip():
         detail = (stderr.strip() or stdout.strip())[-600:]
         raise AskError(f"{answerer.label} gave no answer (exit code {process.returncode}).\n\n```\n{detail}\n```")

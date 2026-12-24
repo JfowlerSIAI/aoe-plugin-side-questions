@@ -12,6 +12,8 @@ ARGS_CHARS = 1_500
 @dataclass
 class Turn:
     prompt: str = ""
+    id: str = ""
+    seq: int = 0
     items: list = field(default_factory=list)  # ["agent" or "user", text, id] or ["tool", dict]
 
 
@@ -25,6 +27,7 @@ class Session:
     agent: str = ""  # set once the session has been switched to another agent
     clears: int = 0
     compacted: bool = False
+    span: tuple = (0, 0)  # AoE's numbers for the first and last thing in the history
 
 
 def clip(text, limit):
@@ -45,13 +48,17 @@ def user_text(body):
 def fold(lines):
     s = Session()
     tools = {}
+    first = 0
     for line in lines:
         if not line.strip():
             continue
-        event = json.loads(line).get("event")
+        line = json.loads(line)
+        event, seq = line.get("event"), line.get("seq") or 0
+        first = first or seq
+        s.span = (first, seq)
         if event == "SessionCleared":
             # The agent no longer knows what came before, so neither should the answer.
-            s = Session(model=s.model, agent=s.agent, clears=s.clears + 1)
+            s = Session(model=s.model, agent=s.agent, clears=s.clears + 1, span=s.span)
             tools = {}
             continue
         if event == "ConversationCompacted":
@@ -61,7 +68,15 @@ def fold(lines):
         kind, body = next(iter(event.items()))
         if kind in ("UserPromptSent", "UserDiffCommentsPrompt"):
             if not body.get("synthesized"):
-                s.turns.append(Turn(prompt=user_text(body)))
+                id = body.get("prompt_id")
+                # AoE sends a message again under the same id when the first try didn't reach the agent.
+                s.turns = [t for t in s.turns if not id or t.id != id or t.items]
+                s.turns.append(Turn(user_text(body), id or f"user-seq-{seq}", seq))
+            continue
+        if kind == "PromptHandoffFailed":
+            for turn in s.turns:
+                if turn.id == body.get("row_id") and turn.seq == (body.get("failure") or {}).get("attempt", turn.seq):
+                    turn.prompt += "\n[AoE couldn't deliver this message, so the agent never saw it.]"
             continue
         if kind == "AgentSwitched":
             s.agent = "claude" if body.get("to") == "claude-code" else body.get("to") or ""
@@ -77,6 +92,7 @@ def fold(lines):
             continue
         if kind == "AcpSessionAssigned":
             if (new := body.get("acp_session_id") or s.native_id) != s.native_id:
+                s.native_whole = s.native_whole and not (s.native_id and s.turns)
                 s.native_id, s.model = new, ""  # a new conversation says which model it uses next
             continue
         if kind == "ConfigOptionsUpdated":
@@ -107,7 +123,13 @@ def fold(lines):
                     "diffs": call.get("diffs")}
             tools[call["id"]] = tool
             items.append(["tool", tool])
-        elif (tool := tools.get(body.get("tool_call_id"))) is not None:
+        else:
+            id = body.get("tool_call_id")
+            tool = tools.get(id)
+            if tool is None or kind == "ToolCallCompleted" and tool["state"] in ("done", "failed"):
+                # AoE shows these too: a result whose start it never got, and a second result.
+                tool = tools[id] = {"title": "Tool", "args": "", **(tool or {}), "state": "running", "output": ""}
+                items.append(["tool", tool])
             if kind == "ToolCallUpdated":
                 tool["title"] = body.get("title") or tool["title"]
                 tool["args"] = body.get("args_preview") or tool["args"]
@@ -120,25 +142,34 @@ def fold(lines):
     return s
 
 
-def is_long(tool):
-    return max(len(tool["title"]), len(tool["args"])) > ARGS_CHARS or len(tool.get("output") or "") > OUTPUT_CHARS or (
-        len(json.dumps(tool.get("diffs"), ensure_ascii=False)) > OUTPUT_CHARS)
-
-
-def render_tool(tool):
+def render_tool(tool, whole=False):
+    cut = (lambda text, limit: text) if whole else clip
     title, args = tool["title"], tool["args"]
-    out = f"[tool, {tool['state']}] {clip(title, ARGS_CHARS)}"
-    if args and args != "{}" and title not in args:
-        out += f"\n{clip(args, ARGS_CHARS)}"
+    out = f"[tool, {tool['state']}] {cut(title, ARGS_CHARS)}"
+    try:
+        repeated = list(json.loads(args).values()) == [title]
+    except (ValueError, AttributeError):
+        repeated = args == title
+    if args and args != "{}" and not repeated:
+        out += f"\n{cut(args, ARGS_CHARS)}"
     if tool.get("diffs"):
-        out += f"\n{clip(json.dumps(tool['diffs'], ensure_ascii=False), OUTPUT_CHARS)}"
+        out += f"\n{cut(json.dumps(tool['diffs'], ensure_ascii=False), OUTPUT_CHARS)}"
     if tool.get("output"):
-        out += f"\n{clip(tool['output'], OUTPUT_CHARS)}"
+        out += f"\n{cut(tool['output'], OUTPUT_CHARS)}"
     return out
 
 
 def size(texts):
     return sum(len(text) + 2 for text in texts)
+
+
+def widest(texts, room):
+    """The longest a message can be if they are all to fit in the room."""
+    low, high = 0, max(map(len, texts))
+    while low < high:
+        middle = (low + high + 1) // 2
+        low, high = (middle, high) if sum(min(len(text), middle) + 2 for text in texts) <= room else (low, middle - 1)
+    return low
 
 
 def newest(texts, room):
@@ -164,17 +195,24 @@ def handoff(session, limit):
     for number, turn in enumerate(turns, 1):
         parts.append((False, f"## Turn {number} of {len(turns)}\n\n[user] {turn.prompt}"))
         for item in turn.items:
-            parts.append((True, render_tool(item[1])) if item[0] == "tool" else (False, f"[{item[0]}] {item[1]}"))
+            parts.append((True, render_tool(item[1], whole=True)) if item[0] == "tool" else (False, f"[{item[0]}] {item[1]}"))
+    everything = f"all {len(turns)} turns" if len(turns) > 1 else "the only turn"
+    if size(text for _, text in parts) <= limit:
+        return "\n\n".join(text for _, text in parts), everything
+    short = iter([render_tool(item[1]) for turn in turns for item in turn.items if item[0] == "tool"])
+    cut = [(is_tool, next(short) if is_tool else text) for is_tool, text in parts]
+    notes = ", long tool output shortened" if cut != parts else ""
+    parts = cut
+    if size(text for _, text in parts) <= limit:
+        return "\n\n".join(text for _, text in parts), everything + notes
     said = [text for is_tool, text in parts if not is_tool]
     tools = [text for is_tool, text in parts if is_tool]
-    notes = ", long tool output shortened" if any(is_long(i[1]) for t in turns for i in t.items if i[0] == "tool") else ""
-    if size(said) + size(tools) <= limit:
-        return "\n\n".join(text for _, text in parts), (f"all {len(turns)} turns" if len(turns) > 1 else "the only turn") + notes
 
     room = limit - 300  # for the notes below
     whole = said
     if size(said) > room:
-        said = [clip(text, MESSAGE_CHARS) for text in said]
+        longest = max(widest(said, room), MESSAGE_CHARS)
+        said = [clip(text, longest) for text in said]
     if size(said) > room:
         # Still too long: the first prompt stays, then the newest messages.
         first = clip(said[0], room // 2)
