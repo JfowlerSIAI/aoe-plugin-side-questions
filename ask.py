@@ -236,7 +236,7 @@ def build(answerer, session, row, question, earlier, settings):
         saw += f" + {len(earlier)} earlier side question{'s' if len(earlier) > 1 else ''}"
     if answerer.tool == "claude":
         argv = ["claude", "-p", "--no-session-persistence", "--tools", CLAUDE_TOOLS, "--strict-mcp-config",
-                "--settings", '{"disableAllHooks":true}']
+                "--settings", '{"disableAllHooks":true}', "--effort", settings["effort"]]
         if resume:
             argv += ["--resume", session.native_id, "--fork-session"]
         if answerer.model:

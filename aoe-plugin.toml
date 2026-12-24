@@ -1,6 +1,6 @@
 id = "jfowlersiai.side-questions"
 name = "Side questions"
-version = "0.4.2"
+version = "0.4.3"
 api_version = 32
 aoe_version = ">=1.30.0, <2.0.0"
 description = "Ask a side question about a structured session, and pick which model answers, without touching the session."
@@ -35,7 +35,7 @@ lazy = true
 [[settings]]
 key = "effort"
 label = "Reasoning effort"
-description = "Effort for side questions a Codex or Gemini model answers. Lower is faster."
+description = "Effort for every side question, whichever model answers. Lower is faster."
 type = "select"
 options = ["low", "medium", "high", "xhigh"]
 default = "medium"

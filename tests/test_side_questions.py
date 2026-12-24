@@ -206,6 +206,7 @@ class Asking(unittest.TestCase):
         argv, text, saw = build(ask.Answerer("claude", "opus", "Opus"), "claude")
         self.assertEqual(argv[argv.index("--tools") + 1], "Read,Grep,Glob")
         self.assertIn("--strict-mcp-config", argv)
+        self.assertEqual(argv[argv.index("--effort") + 1], "medium")
         self.assertIn("--fork-session", argv)
         self.assertEqual((saw, "goal" in text), ("everything the session itself sees", False))
         s.compacted = True
