@@ -10,7 +10,7 @@ import uuid
 
 import ask
 
-DEFAULTS = {"effort": "medium", "context_chars": 300_000, "timeout_secs": 600, "custom": [], "gemini_blocked_folders": []}
+DEFAULTS = {"effort": "medium", "context_chars": 100_000, "timeout_secs": 600, "custom": [], "gemini_blocked_folders": []}
 SKIP = ["archived", "snoozed", "trashed"]
 KEEP = 20  # exchanges per session
 FOLLOW_UPS = 5  # earlier exchanges a new question sees

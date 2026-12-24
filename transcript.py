@@ -3,12 +3,11 @@
 import json
 from dataclasses import dataclass, field
 
-FIRST_PROMPT_CHARS = 12_000
+MESSAGE_CHARS = 12_000
 SUMMARY_CHARS = 30_000
 OUTPUT_CHARS = 2_500
 ARGS_CHARS = 1_500
-PARTIAL_TURN_CHARS = 5_000
-SHORTENED = ", long tool output shortened"
+SHORTENED = ", long output shortened"
 
 
 @dataclass
@@ -101,61 +100,59 @@ def render_tool(tool):
     return out
 
 
-def render_items(turn):
-    return [f"[agent] {item[1]}" if item[0] == "agent" else render_tool(item[1]) for item in turn.items]
-
-
-def cut_turn(head, items, room):
-    """The prompt and as many of the latest steps as fit."""
-    head = clip(head, max(room // 3, 1_000))
-    room, tail = room - len(head) - 100, []
-    for item in reversed(items):
-        if len(item) + 2 > room:
+def newest(texts, room):
+    """How many of the last texts fit in the room."""
+    count = 0
+    for text in reversed(texts):
+        room -= len(text) + 2
+        if room < 0:
             break
-        tail.append(item)
-        room -= len(item) + 2
-    return "\n\n".join([head, f"[... {len(items) - len(tail)} earlier steps of this turn left out ...]", *reversed(tail)])
+        count += 1
+    return count
 
 
 def handoff(session, limit):
-    """Return (text, what_it_saw): the first prompt, the latest compaction summary, then the newest work that fits."""
+    """Return (text, what_it_saw): everything the user and the agent said, then the newest tool calls that fit.
+
+    Tool calls are most of a transcript and age fastest: the model can open a file again, but not an old message.
+    """
     turns = session.turns
     if not turns:
         return "", "an empty session"
-    first = f"## The user's first prompt\n\n{clip(turns[0].prompt, FIRST_PROMPT_CHARS)}"
+    parts = []  # (is_tool, text), in order
+    for number, turn in enumerate(turns, 1):
+        parts.append((False, f"## Turn {number} of {len(turns)}\n\n[user] {clip(turn.prompt, MESSAGE_CHARS)}"))
+        for item in turn.items:
+            is_tool = item[0] == "tool"
+            parts.append((is_tool, render_tool(item[1]) if is_tool else f"[agent] {clip(item[1], MESSAGE_CHARS)}"))
+    said = [text for is_tool, text in parts if not is_tool]
+    tools = [text for is_tool, text in parts if is_tool]
+    if sum(len(text) + 2 for _, text in parts) <= limit:
+        return "\n\n".join(text for _, text in parts), (f"all {len(turns)} turns" if len(turns) > 1 else "the only turn") + SHORTENED
+
     summary = f"## Summary the agent wrote when its context was compacted\n\n{clip(session.summary, SUMMARY_CHARS)}"
-    budget = limit - len(first) - (len(summary) if session.summary else 0)
+    room = limit - len(said[0]) - 300 - (len(summary) if session.summary else 0)  # 300 for the notes below
+    # The first prompt is always kept. If the talk alone is too long, a fifth of the room still goes to tool calls.
+    talk = newest(said[1:], room if sum(len(text) + 2 for text in said[1:]) <= room * 4 // 5 else room * 4 // 5)
+    room -= sum(len(text) + 2 for text in said[len(said) - talk:])
+    calls = newest(tools, room)
 
-    kept, partial = [], False
-    for index in range(len(turns) - 1, -1, -1):
-        head = f"## Turn {index + 1} of {len(turns)}\n\n[user] {turns[index].prompt}"
-        items = render_items(turns[index])
-        size = len(head) + sum(len(i) + 2 for i in items)
-        if size > budget:
-            # One turn can be most of a session, so a turn that doesn't fit gives its latest steps.
-            if budget > PARTIAL_TURN_CHARS or not kept:
-                kept.append(cut_turn(head, items, budget))
-                partial = True
-            break
-        kept.append("\n\n".join([head, *items]))
-        budget -= size
-    kept.reverse()
-
-    left_out = len(turns) - len(kept)
-    if not left_out and not partial:
-        return "\n\n".join(kept), (f"all {len(turns)} turns" if len(turns) > 1 else "the only turn") + SHORTENED
-    parts, saw = [], []
-    if left_out:
-        parts.append(first)
-        saw.append("first prompt")
+    skip = {False: len(said) - 1 - talk, True: len(tools) - calls}
+    out, saw = [parts[0][1]], []
+    if skip[False]:
+        out.append(f"[... the next {skip[False]} messages are left out ...]")
+        saw.append(f"the first prompt + the last {talk} of {len(said) - 1} other messages")
+    else:
+        saw.append("the whole conversation")
     if session.summary:
-        parts.append(summary)
-        saw.append("compaction summary")
-    if left_out:
-        parts.append(f"[... {left_out} earlier turn{'s' if left_out > 1 else ''} left out ...]")
-    whole = len(kept) - partial
-    if whole:
-        saw.append(f"last {whole} of {len(turns)} turns")
-    if partial:
-        saw.append(f"the end of turn {left_out + 1}")
-    return "\n\n".join(parts + kept), " + ".join(saw) + SHORTENED
+        out.append(summary)
+        saw.append("the compaction summary")
+    if skip[True]:
+        out.append(f"[... the first {skip[True]} of {len(tools)} tool calls are left out below ...]")
+        saw.append(f"the last {calls} of {len(tools)} tool calls")
+    for is_tool, text in parts[1:]:
+        if skip[is_tool]:
+            skip[is_tool] -= 1
+        else:
+            out.append(text)
+    return "\n\n".join(out), " + ".join(saw) + SHORTENED

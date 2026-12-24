@@ -38,17 +38,27 @@ class Transcript(unittest.TestCase):
             self.assertIn(part, text)
         self.assertIn("the only turn", saw)
 
-    def test_a_trimmed_session_keeps_the_first_prompt_the_summary_and_the_end_of_a_long_turn(self):
-        long_turn = [line for i in range(100) for line in tool(f"step{i}", "x" * 500)]
-        s = transcript.fold([prompt("THE GOAL"), prompt("middle"), *long_turn, prompt("/compact"),
-                             frame("ConversationCompactionSummary", text="THE SUMMARY")])
+    def test_a_long_session_keeps_everything_said_and_the_newest_tool_calls(self):
+        calls = [line for i in range(100) for line in tool(f"step{i}", "x" * 500)]
+        s = transcript.fold([prompt("THE GOAL"), frame("AgentMessageChunk", text="EARLY REPLY", message_id="a"), prompt("middle"),
+                             *calls, prompt("/compact"), frame("ConversationCompactionSummary", text="THE SUMMARY")])
         text, saw = transcript.handoff(s, 20_000)
-        self.assertLessEqual(len(text), 20_500)
-        self.assertGreater(len(text), 15_000)
-        for part in ("THE GOAL", "THE SUMMARY", "step99", "/compact"):
-            self.assertIn(part, text)
+        self.assertLessEqual(len(text), 20_000)
+        self.assertGreater(len(text), 19_000)
+        order = [text.index(part) for part in ("THE GOAL", "THE SUMMARY", "EARLY REPLY", "middle", "run step99\n", "/compact")]
+        self.assertEqual(order, sorted(order))
         self.assertNotIn("run step0\n", text)
-        self.assertEqual(saw, "first prompt + compaction summary + last 1 of 3 turns + the end of turn 2, long tool output shortened")
+        kept = text.count("[tool, done]")
+        self.assertEqual(saw, f"the whole conversation + the compaction summary + the last {kept} of 100 tool calls, long output shortened")
+
+    def test_a_conversation_too_long_by_itself_keeps_its_first_prompt_its_end_and_some_tool_calls(self):
+        s = transcript.fold([prompt("THE GOAL"), *(prompt(f"message {i} " + "y" * 900) for i in range(50)), *tool("last", "42 passed")])
+        text, saw = transcript.handoff(s, 20_000)
+        self.assertLessEqual(len(text), 20_000)
+        for part in ("THE GOAL", "message 49 ", "42 passed"):
+            self.assertIn(part, text)
+        self.assertNotIn("message 0 ", text)
+        self.assertRegex(saw, r"^the first prompt \+ the last 1\d of 50 other messages, long")
 
     def test_nothing_from_before_a_clear_is_sent(self):
         s = transcript.fold([prompt("secret"), json.dumps({"seq": 2, "event": "SessionCleared"}), prompt("new")])
@@ -105,7 +115,7 @@ class Asking(unittest.TestCase):
         self.assertEqual((argv[0], argv[argv.index("agy") + 1]), ("bwrap", "--no-server"))
         self.assertIn("write_file(*)", argv[argv.index("--settings") + 1])
         self.assertNotIn("--bind", argv)
-        s.summary = "é" * 30_000  # the part of a transcript that never shrinks
+        s.summary = "é" * 30_000  # never cut, like the first prompt
         with self.assertRaisesRegex(ask.AskError, "too long for Gemini"):
             ask.build(ask.Answerer("gemini", "g", "G"), s, "codex", "?" * 140_000, [], "/w", self.SETTINGS, "/o")
         with self.assertRaisesRegex(ask.AskError, "/private"):

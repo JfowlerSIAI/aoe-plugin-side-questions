@@ -164,7 +164,7 @@ def build(answerer, session, session_tool, question, earlier, cwd, settings, out
                 break
             room = GEMINI_PROMPT_BYTES - (size - text_size)
             smaller = len(text) * room // max(text_size, 1) - 1_000
-            if room < 20_000 or smaller >= limit:  # the first prompt and the summary are always kept
+            if room < 20_000 or smaller >= limit:  # the first prompt and the summary always stay
                 raise AskError("The question and earlier answers are too long for Gemini. Shorten it, or clear the pane first.")
             limit = smaller
     if answerer.tool == "claude":

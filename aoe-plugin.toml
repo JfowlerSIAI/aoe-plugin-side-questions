@@ -1,6 +1,6 @@
 id = "jfowlersiai.side-questions"
 name = "Side questions"
-version = "0.2.0"
+version = "0.3.0"
 api_version = 32
 aoe_version = ">=1.30.0, <2.0.0"
 description = "Ask a side question about a structured session, and pick which model answers, without touching the session."
@@ -45,7 +45,7 @@ key = "context_chars"
 label = "Transcript size limit (characters)"
 description = "How much of the session's transcript goes to a model that cannot resume the session itself."
 type = "integer"
-default = 300000
+default = 100000
 min = 20000
 max = 2000000
 

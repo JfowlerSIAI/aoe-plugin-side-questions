@@ -27,7 +27,7 @@ A question sees the last five answered side questions of the same session, so fo
 ## What the answering model sees
 
 - **Claude, asked about a Claude session:** the full session. It resumes a throwaway copy, so a long session costs that much input each time.
-- **Anyone else:** a transcript with tool results, including the turn in progress. If it is over the size limit (300,000 characters by default), it gets the first prompt, the latest compaction summary and the newest work that fits. Long tool output is always shortened. Gemini gets at most 188,000 bytes, because `agy` silently drops the end of a longer message.
+- **Anyone else:** a transcript with tool results, including the turn in progress. If it is over the size limit (100,000 characters by default), it gets everything you and the agent said, the latest compaction summary, and as many of the newest tool calls as fit. Long tool output is always shortened. 100,000 characters is roughly 25,000 to 33,000 tokens. Gemini gets at most 188,000 bytes, because `agy` silently drops the end of a longer message.
 
 Each answer says what it saw.
 
