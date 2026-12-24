@@ -1,6 +1,6 @@
 id = "jfowlersiai.side-questions"
 name = "Side questions"
-version = "0.4.0"
+version = "0.4.1"
 api_version = 32
 aoe_version = ">=1.30.0, <2.0.0"
 description = "Ask a side question about a structured session, and pick which model answers, without touching the session."

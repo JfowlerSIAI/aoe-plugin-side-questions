@@ -1,9 +1,7 @@
 """Agent of Empires worker: JSON-RPC over stdio, a button in the message box and a pane of answers."""
 
 import json
-import os
 import queue
-import signal
 import sys
 import threading
 import time
@@ -101,8 +99,10 @@ class Plugin:
             self.recent = [sid, *(s for s in self.recent if s != sid)]
             dropped, self.recent = self.recent[STORED_SESSIONS:], self.recent[:STORED_SESSIONS]
             recent = list(self.recent)
-        while size(value) > PANE_BYTES:
-            value = value[1:] if len(value) > 1 else [shortened(value[0])]
+        if size(value[-1:]) > PANE_BYTES:
+            value[-1] = shortened(value[-1])
+        while len(value) > 1 and size(value) > PANE_BYTES:
+            value.pop(0)
         for old in dropped:
             self.host.call("plugin.storage.remove", {"key": f"s:{old}"})
         self.host.call("plugin.storage.set", {"key": f"s:{sid}", "value": value})
@@ -293,18 +293,6 @@ def main():
     host = Host(sys.stdout)
     plugin = Plugin(host)
     threading.Thread(target=plugin.guard, args=(plugin.start,), daemon=True).start()
-    def end(*_):
-        for process in list(plugin.running.values()):
-            ask.stop(process)
-        os._exit(0)  # a normal exit can crash on the threads still running
-
-    # AoE ends a worker with SIGTERM, which doesn't reach the models: each runs in a group of its own.
-    # A plain handler could wait for the next line of input to run, so a thread waits for the signal instead.
-    ended, wake = os.pipe()
-    os.set_blocking(wake, False)
-    signal.set_wakeup_fd(wake)
-    signal.signal(signal.SIGTERM, lambda *_: None)
-    threading.Thread(target=lambda: end(os.read(ended, 1)), daemon=True).start()
     for line in sys.stdin:
         try:
             frame = json.loads(line)
@@ -314,7 +302,8 @@ def main():
             threading.Thread(target=plugin.handle, args=(frame,), daemon=True).start()
         elif waiting := host.waiting.get(frame.get("id")):
             waiting.put(frame)
-    end()
+    for process in list(plugin.running.values()):
+        ask.stop(process)
 
 
 if __name__ == "__main__":

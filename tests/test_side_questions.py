@@ -1,7 +1,9 @@
 import json
 import os
 import random
+import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -54,14 +56,14 @@ class Transcript(unittest.TestCase):
         kept = text.count("[tool, done]")
         self.assertEqual(saw, f"the whole conversation + the compaction summary + the last {kept} of 100 tool calls")
 
-    def test_a_conversation_too_long_by_itself_keeps_its_first_prompt_its_end_and_some_tool_calls(self):
+    def test_a_conversation_too_long_by_itself_keeps_its_first_prompt_and_its_end(self):
         s = transcript.fold([prompt("THE GOAL"), *(prompt(f"message {i} " + "y" * 900) for i in range(50)), *tool("last", "42 passed")])
         text, saw = transcript.handoff(s, 20_000)
         self.assertLessEqual(len(text), 20_000)
-        for part in ("THE GOAL", "message 49 ", "42 passed"):
+        for part in ("THE GOAL", "message 49 "):
             self.assertIn(part, text)
         self.assertNotIn("message 0 ", text)
-        self.assertRegex(saw, r"^the first prompt \+ the last 1\d of 50 other messages$")
+        self.assertRegex(saw, r"^the first prompt \+ the last \d\d of 50 other messages$")
 
     def test_a_long_message_is_only_cut_when_the_conversation_does_not_fit(self):
         text = "x" * 8_000 + "MUST KEEP" + "y" * 4_000
@@ -72,17 +74,50 @@ class Transcript(unittest.TestCase):
         kept, saw = transcript.handoff(transcript.fold([prompt("x" * 90_000)]), 20_000)
         self.assertIn("long messages shortened", saw)
 
-    def test_the_limit_holds_for_any_session(self):
+    def test_no_more_of_a_long_conversation_goes_than_has_to(self):
+        first = "x" * 5_000 + "MUST_KEEP" + "y" * 3_991
+        s = transcript.fold([prompt(first), frame("AgentMessageChunk", text="z" * 11_500, message_id="a")])
+        text, saw = transcript.handoff(s, 20_000)
+        self.assertIn(first, text)
+        self.assertGreater(len(text), 19_000)
+        self.assertEqual(saw, "the whole conversation, long messages shortened")
+        replies = [frame("AgentMessageChunk", text=str(i) * 10_001, message_id=str(i)) for i in range(9)]
+        text, saw = transcript.handoff(transcript.fold([prompt("GOAL"), *replies, *(l for i in range(8) for l in tool(f"t{i}", "k" * 2_500))]), 100_000)
+        self.assertTrue(all(str(i) * 10_001 in text for i in range(9)))
+        self.assertIn("the whole conversation + the last", saw)
+        s = transcript.fold([prompt("x" * 9_500), frame("AgentMessageChunk", text="z" * 9_000, message_id="a"), *tool("a", "k" * 2_500),
+                             *tool("b", "k" * 400), frame("ConversationCompactionSummary", text="SUMMARY")])
+        self.assertIn("SUMMARY", transcript.handoff(s, 20_000)[0])
+
+    def test_any_session_stays_under_the_limit_and_is_described_truthfully(self):
         rng = random.Random(1)
-        for _ in range(300):
-            big = lambda top: "w" * rng.choice([0, 5, rng.randrange(top)])
-            lines = [prompt(big(30_000))]
-            for i in range(rng.randrange(40)):
-                lines += rng.choice([[prompt(big(20_000))], tool(f"t{i}", big(9_000)),
-                                     [frame("AgentMessageChunk", text=big(15_000), message_id=str(i))],
-                                     [frame("ConversationCompactionSummary", text=big(60_000))]])
+        for _ in range(1_500):
+            said, lines = [], []
+
+            def say(top, make):
+                said.append(f"<{len(said)}|" + "w" * rng.choice([0, 5, rng.randrange(top)]) + f"|{len(said)}>")
+                lines.append(make(said[-1]))
+            say(30_000, prompt)
+            for i in range(rng.randrange(rng.choice([4, 40]))):
+                kind = rng.randrange(4)
+                if kind == 0:
+                    say(20_000, prompt)
+                elif kind == 1:
+                    say(15_000, lambda text: frame("AgentMessageChunk", text=text, message_id=str(i)))
+                elif kind == 2:
+                    lines += tool(f"t{i}", "k" * rng.randrange(9_000))
+                else:
+                    lines.append(frame("ConversationCompactionSummary", text="s" * rng.randrange(60_000)))
             limit = rng.choice([5_000, 20_000, 100_000])
-            self.assertLessEqual(len(transcript.handoff(transcript.fold(lines), limit)[0]), limit)
+            text, saw = transcript.handoff(transcript.fold(lines), limit)
+            self.assertLessEqual(len(text), limit)
+            present = [i for i in range(len(said)) if f"<{i}|" in text and f"|{i}>" in text]
+            others = int(re.search(r"the last (\d+) of \d+ other messages", saw)[1]) if "other messages" in saw else len(said) - 1
+            self.assertEqual(present, [0, *range(len(said) - others, len(said))], saw)
+            self.assertTrue(others or len(said) == 1, saw)
+            for i in present:
+                self.assertEqual(text.count(f"<{i}|"), 1)
+                self.assertTrue(said[i] in text or "long messages shortened" in saw, saw)
 
     def test_everything_the_user_said_counts_and_tools_end_as_they_really_did(self):
         s = transcript.fold([
@@ -102,19 +137,19 @@ class Transcript(unittest.TestCase):
         self.assertNotIn("secret", transcript.handoff(s, 100_000)[0])
         self.assertEqual(s.clears, 1)
 
-    def test_history_with_a_line_separator_inside_a_message_and_a_lost_start(self):
-        out = subprocess.CompletedProcess([], 0, json.dumps({"event": {"UserPromptSent": {"text": "a\u2028b"}}}, ensure_ascii=False) + "\n",
-                                          "warning: retention window evicted events before seq 0; transcript is partial.")
+    def test_history_with_a_line_separator_inside_a_message_and_with_a_part_missing(self):
+        out = subprocess.CompletedProcess([], 0, json.dumps({"event": {"UserPromptSent": {"text": "a\u2028b"}}}, ensure_ascii=False) + "\n", "")
         with mock.patch("subprocess.run", return_value=out):
-            text, saw = transcript.handoff(ask.history("s1"), 100_000)
-        self.assertIn("a\u2028b", text)
-        self.assertIn("AoE no longer has the whole session", saw)
+            self.assertIn("a\u2028b", transcript.handoff(ask.history("s1"), 100_000)[0])
+            out.stderr = "warning: retention window evicted events before seq 0; transcript is partial."
+            with self.assertRaisesRegex(ask.AskError, "dropped part"):
+                ask.history("s1")
 
 
 class Asking(unittest.TestCase):
     CODEX = staticmethod(lambda: ["gpt-6.3-astra", "gpt-6.2-astra", "gpt-6.2-sol"])
     GEMINI = staticmethod(lambda: {"neon": {"high": "gemini-4-neon-high", "medium": "gemini-4-neon-medium"}})
-    SETTINGS = {"context_chars": 300_000, "effort": "medium", "custom": ["Mine = my-model --fast", "neon = sneaky"], "gemini_blocked_folders": ["/private"]}
+    SETTINGS = {"context_chars": 300_000, "effort": "medium", "custom": ["Mine = my-model --fast", "neon = sneaky"], "gemini_blocked_folders": []}
 
     @staticmethod
     def row(cwd="/w", tool="codex", **more):
@@ -139,7 +174,7 @@ class Asking(unittest.TestCase):
             self.assertEqual((got.tool, got.model), (tool_name, model), name)
         with self.assertRaisesRegex(ask.AskError, "@astra.*@neon.*@mine"):
             self.resolve("nobody", "claude", "fable")
-        for session_tool, model in (("codex", "mystery"), ("gemini", "gemini-2-old"), ("opencode", "x")):
+        for session_tool, model in (("codex", "mystery"), ("codex", "opus"), ("gemini", "gemini-2-old"), ("opencode", "x")):
             with self.assertRaisesRegex(ask.AskError, "Start with a name"):
                 self.resolve("", session_tool, model)
 
@@ -149,6 +184,10 @@ class Asking(unittest.TestCase):
                              frame("AgentSwitched", **{"from": "codex", "to": "claude", "reason": "user"}),
                              frame("AcpSessionAssigned", acp_session_id="new"), options("opus")])
         self.assertEqual((s.agent, s.model), ("claude", "opus"))
+        early = transcript.fold([frame("AcpSessionAssigned", acp_session_id="old"), options("gpt-6.2-sol"), prompt("goal"),
+                                 frame("AcpSessionAssigned", acp_session_id="new"), options("opus"),
+                                 frame("AgentSwitched", **{"from": "codex", "to": "claude", "reason": "user"})])
+        self.assertEqual((early.agent, early.model, early.native_whole), ("claude", "opus", False))
         with mock.patch("ask.native_saved", return_value=True):
             argv, text, _ = ask.build(ask.Answerer("claude", "opus", "Opus"), s, self.row(), "q?", [], self.SETTINGS)
         self.assertNotIn("--resume", argv)
@@ -169,7 +208,7 @@ class Asking(unittest.TestCase):
         self.assertIn("--strict-mcp-config", argv)
         self.assertIn("--fork-session", argv)
         self.assertEqual((saw, "goal" in text), ("everything the session itself sees", False))
-        s.summary = "compacted"
+        s.compacted = True
         self.assertIn("goal", build(ask.Answerer("claude", "opus", "Opus"), "claude")[1])
         s.native_whole = False  # Claude lost its own conversation and AoE started it another
         self.assertNotIn("--resume", build(ask.Answerer("claude", "opus", "Opus"), "claude")[0])
@@ -192,8 +231,6 @@ class Asking(unittest.TestCase):
         self.assertNotIn("--bind", argv)
         with self.assertRaisesRegex(ask.AskError, "too long for Gemini"):
             ask.build(ask.Answerer("gemini", "g", "G"), s, self.row(), "?" * 180_000, [], self.SETTINGS)
-        with self.assertRaisesRegex(ask.AskError, "/private"):
-            build("/private/project")
 
     def test_a_private_project_stays_private_in_its_other_checkouts(self):
         git = lambda cwd, *args: subprocess.run(["git", "-C", cwd, "-c", "user.name=t", "-c", "user.email=t@t", *args], check=True, capture_output=True)
@@ -205,15 +242,56 @@ class Asking(unittest.TestCase):
                 git(repo, "commit", "-q", "--allow-empty", "-m", "a")
             git(private, "worktree", "add", "-q", f"{top}/private-worktrees/topic")
             git(private, "worktree", "add", "-q", f"{private}/.wt/inner")
+            git(private, "worktree", "add", "-q", f"{top}/folder/clone")
             for row in (self.row(f"{top}/private-worktrees/topic"), self.row(f"{private}/.wt/inner"),
                         self.row(f"{top}/gone", worktree={"main_repo_path": private}),
                         self.row(f"{top}/ws", workspace_repos=[{"source_path": private, "worktree_path": f"{top}/ws/private"}])):
-                with self.assertRaisesRegex(ask.AskError, "keep Gemini out"):
+                with self.assertRaisesRegex(ask.AskError, "Not sent"):
                     ask.keep_from_gemini(row, [private])
-            hidden = ask.keep_from_gemini(self.row(other), [private, f"{top}/missing"])
-            self.assertEqual([str(p) for p in hidden], [private, f"{top}/private-worktrees/topic"])
-            with self.assertRaisesRegex(ask.AskError, "isn't a full path"):
-                ask.keep_from_gemini(self.row(other), ["projects/private"])
+            hidden = ask.keep_from_gemini(self.row(other), [private])
+            self.assertEqual([str(p) for p in hidden], [f"{top}/folder/clone", private, f"{private}/.wt/inner", f"{top}/private-worktrees/topic"])
+            self.assertIn(f"{top}/private-worktrees/topic", map(str, ask.keep_from_gemini(self.row(other), [f"{top}/folder"])))
+            for wrong, why in (("projects/private", "is not a full path"), (f"{top}/missing", "does not exist")):
+                with self.assertRaisesRegex(ask.AskError, why):
+                    ask.keep_from_gemini(self.row(other), [wrong])
+
+    @unittest.skipUnless(shutil.which("bwrap"), "needs bubblewrap")
+    def test_a_private_folder_inside_a_repository_is_hidden_in_every_checkout(self):
+        git = lambda *args: subprocess.run(["git", "-C", repo, "-c", "user.name=t", "-c", "user.email=t@t", *args], check=True, capture_output=True)
+        with tempfile.TemporaryDirectory(dir="/var/tmp") as top:
+            repo = f"{os.path.realpath(top)}/repo"
+            for name in ("private", "public"):
+                Path(repo, name).mkdir(parents=True)
+                Path(repo, name, "f.txt").write_text(name)
+            subprocess.run(["git", "init", "-q", repo], check=True)
+            git("add", ".")
+            git("commit", "-qm", "a")
+            git("worktree", "add", "-q", f"{top}/topic")
+            for cwd in (repo, f"{repo}/public", f"{top}/topic", f"{top}/topic/public"):
+                hidden = ask.keep_from_gemini(self.row(cwd), [f"{repo}/private"])
+                look = f"cat {repo}/public/f.txt; ls {repo}/private {top}/topic/private"
+                seen = subprocess.run([*ask.box(cwd, *hidden), "sh", "-c", look], capture_output=True, text=True)
+                self.assertIn("public", seen.stdout, seen.stderr)
+                self.assertNotIn("f.txt", seen.stdout)
+            for cwd in (f"{repo}/private", f"{top}/topic/private"):
+                with self.assertRaisesRegex(ask.AskError, "keep Gemini out"):
+                    ask.keep_from_gemini(self.row(cwd), [f"{repo}/private"])
+
+    @unittest.skipUnless(shutil.which("bwrap"), "needs bubblewrap")
+    def test_a_project_inside_aoes_own_folder_is_readable_and_the_rest_of_it_is_not(self):
+        with tempfile.TemporaryDirectory(dir="/var/tmp") as home:
+            scratch = Path(home, "agent-of-empires/scratch/1")
+            scratch.mkdir(parents=True)
+            Path(scratch, "note.txt").write_text("SCRATCH")
+            Path(home, "agent-of-empires/daemon.sock").write_text("")
+            with mock.patch.dict(os.environ, XDG_CONFIG_HOME=home):
+                argv = ask.box(str(scratch))
+            seen = subprocess.run([*argv, "sh", "-c", f"cat note.txt; echo; ls {home}/agent-of-empires"], capture_output=True, text=True).stdout
+            with mock.patch.dict(os.environ, XDG_CONFIG_HOME=home):
+                argv = ask.box(home)  # a session in the home folder
+            outside = subprocess.run([*argv, "ls", "-A", f"{home}/agent-of-empires"], capture_output=True, text=True)
+        self.assertEqual(seen.split(), ["SCRATCH", "scratch"])
+        self.assertEqual((outside.returncode, outside.stdout), (0, ""))
 
     @unittest.skipUnless(shutil.which("bwrap"), "needs bubblewrap")
     def test_a_custom_command_answers_from_stdin_and_cannot_write_or_reach_services(self):
@@ -236,14 +314,15 @@ class Worker(unittest.TestCase):
         fakes = {
             "aoe": f"cat <<'X'\n{prompt('goal')}\nX",
             "codex": 'if [ "$1" = debug ]; then echo \'{"models":[{"slug":"gpt-6.3-astra"}]}\'; exit; fi\n'
-                     f'if grep -q SLOW; then echo $$ > "{self.dir.name}/pid"; sleep 60; fi\necho "Looks right"',
+                     f'if grep -q SLOW; then echo $$ > "{self.dir.name}/pid"; exec sleep 60; fi\necho "Looks right"',
         }
         for name, body in fakes.items():
             path = Path(self.dir.name, name)
             path.write_text(f"#!/bin/sh\n{body}\n")
             path.chmod(0o755)
         self.worker = subprocess.Popen([ROOT / "bin/start"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
-                                       env={**os.environ, "PATH": f"{self.dir.name}:{os.environ['PATH']}"})
+                                       env={**os.environ, "PATH": f"{self.dir.name}:{os.environ['PATH']}"},
+                                       start_new_session=True)
         self.addCleanup(self.worker.stdout.close)
         self.addCleanup(self.worker.wait, 10)
         self.addCleanup(self.worker.stdin.close)
@@ -295,24 +374,40 @@ class Worker(unittest.TestCase):
                  if m == "plugin.storage.set" or "draft_operation" in (p.get("payload") or {})]
         self.assertLess(order.index("plugin.storage.set"), order.index("clear"))
 
-    def test_the_model_is_stopped_when_aoe_ends_the_worker(self):
+    def test_the_model_ends_with_the_worker(self):
+        """AoE kills the worker outright, then signals its process group."""
         self.ask("@astra SLOW question")
         pid = Path(self.dir.name, "pid")
-        self.until(lambda m: pid.exists() or time.sleep(0.1))
-        self.worker.terminate()
+        self.until(lambda m: pid.exists() and pid.read_text().strip() or time.sleep(0.1))
+        self.assertEqual(os.getpgid(int(pid.read_text())), self.worker.pid)
+        self.worker.kill()
         self.worker.wait(5)
-        time.sleep(0.3)
-        with self.assertRaises(ProcessLookupError):
-            os.kill(int(pid.read_text()), 0)
+        os.killpg(self.worker.pid, signal.SIGTERM)
+        for _ in range(50):
+            try:
+                os.kill(int(pid.read_text()), 0)
+            except ProcessLookupError:
+                return
+            time.sleep(0.1)
+        self.fail("the model is still running")
+
+    def test_a_very_long_name_is_part_of_the_question(self):
+        self.assertEqual(ask.parse("@" + "a" * 60_000 + " why?")[0], "")
 
     def test_a_huge_answer_is_cut_and_not_lost(self):
         host = mock.Mock(call=mock.Mock(return_value={}))
+        plugin = worker.Plugin(host)
+        plugin.exchanges["s1"] = [{"id": str(n), "question": "q", "answer": "a" * n, "state": "done", "who": "w", "saw": "", "seconds": 1}
+                                  for n in (50_000, 15_000)]
+        plugin.save("s1")
+        self.assertEqual([len(e["answer"]) for e in host.call.call_args_list[0].args[1]["value"]], [15_000])
         for text in ("a" * 61_000, "漢" * 40_000):
             plugin = worker.Plugin(host)
-            plugin.exchanges["s1"] = [{"id": "1", "question": "q", "answer": text, "state": "done", "who": "w", "saw": "", "seconds": 1}]
+            old = {"id": "0", "question": "OLD", "answer": "a" * 100, "state": "done", "who": "w", "saw": "", "seconds": 1}
+            plugin.exchanges["s1"] = [old, {"id": "1", "question": "q", "answer": text, "state": "done", "who": "w", "saw": "", "seconds": 1}]
             plugin.save("s1")
             kept = next(c.args[1]["value"] for c in host.call.call_args_list[::-1] if c.args[1].get("key") == "s:s1")
-            self.assertEqual(kept[0]["answer"][:10_000], text[:10_000])
+            self.assertEqual((kept[0]["question"], kept[1]["answer"][:10_000]), ("OLD", text[:10_000]))
             self.assertLess(worker.size(kept), 65_536)
             self.assertLess(worker.size(plugin.render("s1")), 65_536)
 

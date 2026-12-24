@@ -24,7 +24,7 @@ class Session:
     model: str = ""
     agent: str = ""  # set once the session has been switched to another agent
     clears: int = 0
-    partial: bool = False  # AoE no longer has all of it
+    compacted: bool = False
 
 
 def clip(text, limit):
@@ -54,6 +54,8 @@ def fold(lines):
             s = Session(model=s.model, agent=s.agent, clears=s.clears + 1)
             tools = {}
             continue
+        if event == "ConversationCompacted":
+            s.compacted = True
         if not isinstance(event, dict):
             continue
         kind, body = next(iter(event.items()))
@@ -63,7 +65,7 @@ def fold(lines):
             continue
         if kind == "AgentSwitched":
             s.agent = "claude" if body.get("to") == "claude-code" else body.get("to") or ""
-            s.model, s.native_id, s.native_whole = "", "", False
+            s.native_whole = False
             continue
         if kind == "SessionContextReset":
             s.native_whole = not s.turns
@@ -74,7 +76,8 @@ def fold(lines):
                     tool["state"] = "stopped"
             continue
         if kind == "AcpSessionAssigned":
-            s.native_id = body.get("acp_session_id") or s.native_id
+            if (new := body.get("acp_session_id") or s.native_id) != s.native_id:
+                s.native_id, s.model = new, ""  # a new conversation says which model it uses next
             continue
         if kind == "ConfigOptionsUpdated":
             options = body.get("options") or body.get("config_options") or []
@@ -164,27 +167,36 @@ def handoff(session, limit):
             parts.append((True, render_tool(item[1])) if item[0] == "tool" else (False, f"[{item[0]}] {item[1]}"))
     said = [text for is_tool, text in parts if not is_tool]
     tools = [text for is_tool, text in parts if is_tool]
-    notes = (", long tool output shortened" if any(is_long(i[1]) for t in turns for i in t.items if i[0] == "tool") else "") + (
-        ", and AoE no longer has the whole session" if session.partial else "")
+    notes = ", long tool output shortened" if any(is_long(i[1]) for t in turns for i in t.items if i[0] == "tool") else ""
     if size(said) + size(tools) <= limit:
         return "\n\n".join(text for _, text in parts), (f"all {len(turns)} turns" if len(turns) > 1 else "the only turn") + notes
 
     room = limit - 300  # for the notes below
+    whole = said
     if size(said) > room:
-        short = [clip(text, MESSAGE_CHARS) for text in said]
-        notes = (", long messages shortened" if short != said else "") + notes
-        said = short
+        said = [clip(text, MESSAGE_CHARS) for text in said]
+    if size(said) > room:
+        # Still too long: the first prompt stays, then the newest messages.
+        first = clip(said[0], room // 2)
+        left = room - len(first) - 2
+        talk = newest(said[1:], left)
+        kept = said[len(said) - talk:]
+        left -= size(kept)
+        if left > 1_000 and talk < len(said) - 1:
+            kept.insert(0, clip(said[len(said) - talk - 1], left - 2))
+        said = [first, *kept]
     talk = len(said) - 1
-    if size(said) > room:
-        # The first prompt always stays, and a fifth of the room still goes to tool calls.
-        said[0] = clip(said[0], room // 4)
-        talk = newest(said[1:], room * 4 // 5 - len(said[0]))
-    first, said = said[0], said[len(said) - talk:]
+    if said != [whole[0], *whole[len(whole) - talk:]]:
+        notes = ", long messages shortened" + notes
+    first, said = said[0], said[1:]
     room -= len(first) + 2 + size(said)
     summary = ""
-    if session.summary and room > 2_000:
-        summary = f"## Summary the agent wrote when its context was compacted\n\n{clip(session.summary, min(SUMMARY_CHARS, room // 2))}"
-        room -= len(summary) + 2
+    if session.summary:
+        text = clip(session.summary, min(SUMMARY_CHARS, max(room // 2, 1_000)))
+        text = f"## Summary the agent wrote when its context was compacted\n\n{text}"
+        if len(text) + 2 <= room:
+            summary = text
+            room -= len(text) + 2
     calls = newest(tools, room)
 
     out, saw = [first], []

@@ -42,7 +42,7 @@ class Answerer:
 def parse(text):
     """`/btw @astra why?` -> ("astra", "why?"). Both prefixes are optional."""
     text = re.sub(r"^\s*/btw\b", "", text).strip()
-    match = re.match(r"@([\w.\-]*\w)[,:;.!?]*(?=\s|$)\s*(.*)", text, re.DOTALL)
+    match = re.match(r"@([\w.\-]{0,60}\w)[,:;.!?]*(?=\s|$)\s*(.*)", text, re.DOTALL)
     return (match[1].lower(), match[2].strip()) if match else ("", text)
 
 
@@ -75,14 +75,20 @@ def custom_commands(lines):
 
 
 def resolve(name, session_tool, session_model, settings, codex=codex_models, gemini=gemini_models):
-    named = bool(name)
-    if not named:
+    if not name:
         model = "" if session_model == "default" else session_model
         if session_tool == "claude":
             return Answerer("claude", model, (model or "Claude").capitalize())
-        if session_tool not in ("codex", "gemini"):
-            raise AskError(f"A {session_tool} session can't answer its own side questions yet. Start with a name, such as `@opus`.")
-        name = model or session_tool
+        own = None
+        if session_tool in ("codex", "gemini"):
+            try:
+                own = resolve(model or session_tool, session_tool, "", {**settings, "custom": []}, codex, gemini)
+            except AskError:
+                pass
+        if not own or own.tool != session_tool:
+            raise AskError(f"This session's own model (`{model or session_tool}`) can't be asked on the side. "
+                           "Start with a name, such as `@opus`.")
+        return own
     if name == "claude":
         return Answerer("claude", "", "Claude")
     if name in CLAUDE_NAMES or name.startswith("claude-"):
@@ -103,8 +109,6 @@ def resolve(name, session_tool, session_model, settings, codex=codex_models, gem
         return Answerer("gemini", slug, slug)
     if any(name in levels.values() for levels in families.values()):
         return Answerer("gemini", name, name)
-    if not named:
-        raise AskError(f"This session's own model, `{name}`, can't be asked on the side. Start with a name, such as `@opus`.")
     # Last, so a command can't take over a built-in name and slip past Gemini's limits.
     custom = custom_commands(settings["custom"])
     if name in custom:
@@ -114,35 +118,46 @@ def resolve(name, session_tool, session_model, settings, codex=codex_models, gem
     raise AskError(f"I don't know `@{name}`. You can ask {names}.")
 
 
-def checkouts(path):
-    """The folder, and every other checkout of the same repository."""
-    paths = {Path(path).resolve()}
+def twins(path):
+    """The folder, and the same folder in every other checkout of its repository."""
+    path = Path(path).resolve()
+    git = lambda *args: subprocess.run(["git", "-C", str(path), *args], capture_output=True, text=True, timeout=10,
+                                       env={**os.environ, "LC_ALL": "C"})
     try:
-        out = subprocess.run(["git", "-C", str(path), "worktree", "list", "--porcelain"], capture_output=True, text=True, timeout=10)
+        top, trees = git("rev-parse", "--show-toplevel"), git("worktree", "list", "--porcelain")
     except (OSError, subprocess.TimeoutExpired):
-        raise AskError("Not sent: I couldn't check this project against the folders you keep from Gemini.") from None
-    return paths | {Path(line[9:]).resolve() for line in out.stdout.split("\n") if line.startswith("worktree ")}
+        top = trees = None
+    if top and "not a git repository" in top.stderr:
+        return {path}
+    bare = top and "must be run in a work tree" in top.stderr
+    if not top or trees.returncode or top.returncode and not bare:
+        raise AskError(f"Not sent: I couldn't check `{path}` against the folders you keep from Gemini.")
+    inside = "" if bare else path.relative_to(Path(top.stdout.rstrip("\n")).resolve())
+    return {path} | {Path(line[9:]).resolve() / inside for line in trees.stdout.split("\n") if line.startswith("worktree ")}
 
 
 def keep_from_gemini(row, folders):
-    """Refuse a session that touches one of the user's private folders. Return every folder to hide from the others."""
+    """Refuse a session in one of the user's private folders. Return every folder to hide from the others."""
     private = set()
-    for folder in filter(str.strip, folders):
-        path = Path(folder.strip()).expanduser()
-        if not path.is_absolute():
-            raise AskError(f"Not sent: `{folder}` in the folders you keep from Gemini isn't a full path. Start it with `/` or `~/`.")
-        private.add(path.resolve())
+    for folder in filter(None, map(str.strip, folders)):
+        path = Path(folder).expanduser()
+        if not path.is_absolute() or not path.is_dir():
+            raise AskError(f"Not sent: `{folder}`, in the folders you keep from Gemini, "
+                           f"{'does not exist' if path.is_absolute() else 'is not a full path'}. Fix or remove it in the plugin's settings.")
+        private |= twins(path)
+        for inner in (*path.glob("*/.git"), *path.glob("*/*/.git")):  # a folder of repositories
+            private |= twins(inner.parent)
     if not private:
         return []
     places = [row["project_path"], (row.get("worktree") or {}).get("main_repo_path")]
     for repo in row.get("workspace_repos") or []:
         places += [repo.get("source_path"), repo.get("worktree_path")]
-    used = set().union(*(checkouts(place) for place in places if place))
-    for folder in private:
-        if any(path.is_relative_to(folder) for path in used):
-            raise AskError(f"Not sent: your settings keep Gemini out of `{folder}`.")
-    hide = set().union(*(checkouts(folder) for folder in private))
-    return sorted(path for path in hide if path.is_dir() and not hide & set(path.parents))
+    for place in filter(None, places):
+        # Checked before asking git, which can't help with a checkout that is gone.
+        for path in ({Path(place).resolve()}, twins(place)):
+            if any(p.is_relative_to(folder) for p in path for folder in private):
+                raise AskError(f"Not sent: your settings keep Gemini out of `{place}`.")
+    return sorted(path for path in private if path.is_dir())
 
 
 def box(cwd, *hidden):
@@ -151,13 +166,16 @@ def box(cwd, *hidden):
         raise AskError("This model needs the `bwrap` sandbox to keep it read-only, and it isn't installed. "
                        "On Ubuntu or Debian: `sudo apt install bubblewrap`.")
     cwd = os.path.realpath(cwd)  # bwrap can't mount onto a path that goes through a link
-    argv = ["bwrap", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp", "--ro-bind", cwd, cwd]
-    # A read-only mount doesn't stop a program asking a service to act, so the services' sockets are hidden too.
-    argv += ["--tmpfs", "/run", "--ro-bind-try", "/run/systemd/resolve", "/run/systemd/resolve"]  # the second is for DNS
     aoe = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "agent-of-empires"
-    for path in (aoe.resolve(), *hidden):
-        if path.is_dir() and not Path(cwd).is_relative_to(path):
-            argv += ["--tmpfs", str(path)]
+    argv = ["bwrap", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp"]
+    # A read-only mount doesn't stop a program asking a service to act, so AoE's and the system's sockets are hidden too.
+    argv += ["--tmpfs", "/run", "--ro-bind-try", "/run/systemd/resolve", "/run/systemd/resolve"]  # the second is for DNS
+    project = ["--ro-bind", cwd, cwd]
+    hide_aoe = ["--tmpfs", str(aoe.resolve())] if aoe.is_dir() else []
+    # The project can be inside AoE's folder, or the other way round. The later mount wins.
+    argv += hide_aoe + project if Path(cwd).is_relative_to(aoe.resolve()) else project + hide_aoe
+    for path in hidden:
+        argv += ["--tmpfs", str(path)]
     return [*argv, "--unshare-pid", "--die-with-parent", "--chdir", cwd]
 
 
@@ -170,10 +188,12 @@ def history(session_id):
     out = subprocess.run(["aoe", "acp", "history", session_id, "--json"], capture_output=True, text=True, timeout=60)
     if out.returncode:
         raise AskError(f"Couldn't read the session's transcript: {out.stderr.strip()[-300:]}")
+    if "transcript is partial" in out.stderr:
+        # What is left can stop before the newest work, so an answer from it could be wrong without saying so.
+        raise AskError("AoE has dropped part of this session's history, so I can't tell what an answer would be based on. "
+                       "Its `replay_events` setting controls how much it keeps.")
     # Not splitlines(): that also splits inside a message at characters such as U+2028.
-    session = transcript.fold(out.stdout.split("\n"))
-    session.partial = "transcript is partial" in out.stderr
-    return session
+    return transcript.fold(out.stdout.split("\n"))
 
 
 def native_saved(native_id):
@@ -193,9 +213,8 @@ def build(answerer, session, row, question, earlier, settings):
               and native_saved(session.native_id))
     if resume:
         prompt, saw = f"{RULES}{asked}", "everything the session itself sees"
-        if session.summary:
-            first = transcript.clip(session.turns[0].prompt, transcript.MESSAGE_CHARS)
-            prompt = f"{RULES}\n\nThe session has been compacted. Its first prompt was:\n\n{first}{asked}"
+        if session.compacted and session.turns:
+            prompt = f"{RULES}\n\nThe session has been compacted. Its first prompt was:\n\n{session.turns[0].prompt}{asked}"
             saw += " + the first prompt"
     else:
         limit = settings["context_chars"]
@@ -257,7 +276,7 @@ def gemini_answer(stdout):
 
 def run(answerer, argv, prompt, cwd, timeout, started=lambda process: None):
     try:
-        process = subprocess.Popen(argv, cwd=cwd, env=child_env(), text=True, start_new_session=True,
+        process = subprocess.Popen(argv, cwd=cwd, env=child_env(), text=True,
                                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     except OSError as e:
         raise AskError(f"Couldn't start `{argv[0]}`: {e.strerror}") from e
@@ -266,7 +285,6 @@ def run(answerer, argv, prompt, cwd, timeout, started=lambda process: None):
         stdout, stderr = process.communicate(prompt, timeout=timeout)
     except subprocess.TimeoutExpired:
         stop(process)
-        process.communicate()
         raise AskError(f"No answer after {timeout} seconds, so I stopped it.") from None
     answer = gemini_answer(stdout) if answerer.tool == "gemini" else stdout
     if process.returncode or not answer.strip():
@@ -276,7 +294,9 @@ def run(answerer, argv, prompt, cwd, timeout, started=lambda process: None):
 
 
 def stop(process):
+    """End one answer. When AoE ends the plugin it ends these too, because they share the worker's process group."""
+    process.terminate()  # `codex` passes this on to the program it wraps
     try:
-        os.killpg(process.pid, signal.SIGKILL)
-    except ProcessLookupError:
-        pass
+        process.wait(3)
+    except subprocess.TimeoutExpired:
+        process.kill()
